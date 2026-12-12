@@ -208,7 +208,7 @@ async def _send_dtmf_once(room: rtc.Room, digit: str) -> None:
     logger.info("Sent DTMF digit '%s' once to accept call.", clean_digit)
 
 
-@server.rtc_session()
+@server.rtc_session(agent_name="voice-assistant")
 async def entrypoint(ctx: JobContext) -> None:
     call_start = time.monotonic()
     logged_usage = False

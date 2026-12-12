@@ -51,4 +51,190 @@ def _headers() -> dict[str, str]:
 async def _post_tool(endpoint: str, payload: dict, timeout: float = 10.0) -> dict:
     if not TOOL_SERVER_URL:
         return {"result": "Tool server URL is not configured."}
-    url = f"{TOOL_SERVER_URL}{endpoint
+    url = f"{TOOL_SERVER_URL}{endpoint}"
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            resp = await client.post(url, json=payload, headers=_headers())
+            resp.raise_for_status()
+            return resp.json()
+    except Exception as exc:
+        logger.warning("Tool call to %s failed: %s", endpoint, exc)
+        return {"result": "Sorry, that tool is temporarily unavailable."}
+
+
+class PhoneAssistantAgent(Agent):
+    def __init__(self) -> None:
+        super().__init__(instructions=SYSTEM_INSTRUCTIONS)
+
+    @function_tool
+    async def get_quote(
+        self,
+        context: RunContext,
+        symbol: Annotated[str, "Stock ticker symbol, e.g., AAPL or GOOGL"],
+    ) -> str:
+        """Look up a current stock quote."""
+        data = await _post_tool("/tools/get_quote", {"symbol": symbol})
+        return str(data.get("result", ""))
+
+    @function_tool
+    async def get_weather(
+        self,
+        context: RunContext,
+        location: Annotated[str, "City and state or location name"],
+    ) -> str:
+        """Look up current weather for a location."""
+        data = await _post_tool("/tools/get_weather", {"location": location})
+        return str(data.get("result", ""))
+
+    @function_tool
+    async def get_news(
+        self,
+        context: RunContext,
+        topic: Annotated[str, "News topic or 'top headlines'"] = "top headlines",
+    ) -> str:
+        """Get recent news headlines."""
+        data = await _post_tool("/tools/get_news", {"topic": topic})
+        return str(data.get("result", ""))
+
+    @function_tool
+    async def web_search(
+        self,
+        context: RunContext,
+        query: Annotated[str, "Search query"],
+    ) -> str:
+        """Search the web for general information or current facts."""
+        data = await _post_tool("/tools/web_search", {"query": query})
+        return str(data.get("result", ""))
+
+    @function_tool
+    async def read_emails(
+        self,
+        context: RunContext,
+        max_results: Annotated[int, "Number of emails to read (1 to 10)"] = 5,
+        query: Annotated[str, "Gmail search query, e.g. is:unread"] = "is:unread",
+    ) -> str:
+        """Read recent emails from Gmail."""
+        data = await _post_tool(
+            "/tools/read_emails", {"max_results": max_results, "query": query}
+        )
+        return str(data.get("result", ""))
+
+    @function_tool
+    async def send_email(
+        self,
+        context: RunContext,
+        to: Annotated[str, "Recipient email address"],
+        subject: Annotated[str, "Email subject line"],
+        body: Annotated[str, "Email message body"],
+    ) -> str:
+        """Send an email via Gmail. Only call after the user explicitly confirms."""
+        data = await _post_tool(
+            "/tools/send_email", {"to": to, "subject": subject, "body": body}
+        )
+        return str(data.get("result", ""))
+
+    @function_tool
+    async def trash_email(
+        self,
+        context: RunContext,
+        message_id: Annotated[str, "Gmail message ID returned by read_emails"],
+    ) -> str:
+        """Move a Gmail message to Trash. Only call after explicit user confirmation."""
+        data = await _post_tool("/tools/trash_email", {"message_id": message_id})
+        return str(data.get("result", ""))
+
+    @function_tool
+    async def send_sms(
+        self,
+        context: RunContext,
+        phone: Annotated[str, "Recipient phone number in E.164 format, e.g. +15551234567"],
+        message: Annotated[str, "Plain-text SMS message body with no URLs"],
+    ) -> str:
+        """Send an SMS text message. Only call after the user explicitly confirms."""
+        data = await _post_tool(
+            "/tools/send_sms", {"phone": phone, "message": message}
+        )
+        return str(data.get("result", ""))
+
+    @function_tool
+    async def read_sms(
+        self,
+        context: RunContext,
+        max_results: Annotated[int, "Number of recent SMS messages to read (1 to 10)"] = 5,
+    ) -> str:
+        """Read recent incoming SMS messages forwarded from FlyNumber."""
+        data = await _post_tool("/tools/read_sms", {"max_results": max_results})
+        return str(data.get("result", ""))
+
+    @function_tool
+    async def get_usage(self, context: RunContext) -> str:
+        """Check how many monthly minutes have been used and how many remain."""
+        data = await _post_tool("/tools/get_usage", {})
+        return str(data.get("result", ""))
+
+
+server = AgentServer()
+
+
+async def _send_dtmf_once(room: rtc.Room, digit: str) -> None:
+    dtmf_code_map = {
+        "0": 0,
+        "1": 1,
+        "2": 2,
+        "3": 3,
+        "4": 4,
+        "5": 5,
+        "6": 6,
+        "7": 7,
+        "8": 8,
+        "9": 9,
+        "*": 10,
+        "#": 11,
+    }
+    clean_digit = digit.strip()[:1]
+    code = dtmf_code_map.get(clean_digit)
+    if code is None or room.local_participant is None:
+        logger.warning("Invalid DTMF digit '%s' or local participant not ready.", digit)
+        return
+
+    await room.local_participant.publish_dtmf(code=code, digit=clean_digit)
+    logger.info("Sent DTMF digit '%s' once to accept call.", clean_digit)
+
+
+@server.rtc_session(agent_name="voice-assistant")
+async def entrypoint(ctx: JobContext) -> None:
+    call_start = time.monotonic()
+    logged_usage = False
+
+    async def record_call_duration() -> None:
+        nonlocal logged_usage
+        if logged_usage:
+            return
+        logged_usage = True
+        elapsed_minutes = max(0.1, (time.monotonic() - call_start) / 60.0)
+        await _post_tool(
+            "/tools/log_call", {"minutes": round(elapsed_minutes, 2)}, timeout=5.0
+        )
+
+    ctx.add_shutdown_callback(record_call_duration)
+
+    await ctx.connect()
+
+    session = AgentSession(
+        llm=google.realtime.RealtimeModel(voice=GEMINI_VOICE),
+    )
+
+    await session.start(room=ctx.room, agent=PhoneAssistantAgent())
+
+    if SECURUS_DTMF_DIGIT:
+        await asyncio.sleep(max(0.0, SECURUS_DTMF_DELAY_SEC))
+        await _send_dtmf_once(ctx.room, SECURUS_DTMF_DIGIT)
+        await asyncio.sleep(max(0.0, POST_DTMF_PAUSE_SEC))
+
+    await session.generate_reply(
+        instructions='Say only "Hello." and nothing else.'
+    )
+
+
+if __name__ == "__main__":
+    cli.run_app(server)

@@ -23,9 +23,10 @@ logger = logging.getLogger("voice-assistant-agent")
 
 TOOL_SERVER_URL = os.getenv("TOOL_SERVER_URL", "").rstrip("/")
 TOOL_API_KEY = os.getenv("TOOL_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
 SECURUS_DTMF_DIGIT = os.getenv("SECURUS_DTMF_DIGIT", "1").strip()
-SECURUS_DTMF_DELAY_SEC = float(os.getenv("SECURUS_DTMF_DELAY_SEC", "6.0"))
+SECURUS_DTMF_DELAY_SEC = float(os.getenv("SECURUS_DTMF_DELAY_SEC", "20.0"))
+POST_DTMF_PAUSE_SEC = float(os.getenv("POST_DTMF_PAUSE_SEC", "5.0"))
+GEMINI_VOICE = "Kore"
 
 SYSTEM_INSTRUCTIONS = """
 You are a helpful, voice-only phone assistant speaking with a single user.
@@ -228,26 +229,16 @@ async def entrypoint(ctx: JobContext) -> None:
     if SECURUS_DTMF_DIGIT:
         await asyncio.sleep(max(0.0, SECURUS_DTMF_DELAY_SEC))
         await _send_dtmf_once(ctx.room, SECURUS_DTMF_DIGIT)
+        await asyncio.sleep(max(0.0, POST_DTMF_PAUSE_SEC))
 
     session = AgentSession(
-        llm=google.realtime.RealtimeModel(),
+        llm=google.realtime.RealtimeModel(voice=GEMINI_VOICE),
     )
 
     await session.start(room=ctx.room, agent=PhoneAssistantAgent())
 
-    usage_data = await _post_tool("/tools/get_usage", {}, timeout=5.0)
-    remaining = usage_data.get("remaining_minutes")
-    low_minutes_note = ""
-    if isinstance(remaining, (int, float)) and remaining < 200:
-        low_minutes_note = (
-            f" Mention naturally that about {round(remaining, 1)} minutes remain this month."
-        )
-
     await session.generate_reply(
-        instructions=(
-            f"Greet the caller naturally and briefly now that the call is connected.{low_minutes_note} "
-            "Ask how you can help."
-        )
+        instructions='Say only "Hello." and nothing else.'
     )
 
 

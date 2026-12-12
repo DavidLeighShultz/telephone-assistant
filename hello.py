@@ -12,12 +12,11 @@ from livekit.agents import (
     AgentServer,
     AgentSession,
     JobContext,
-    JobProcess,
     RunContext,
     cli,
     function_tool,
 )
-from livekit.plugins import deepgram, google, silero
+from livekit.plugins import google
 
 load_dotenv()
 logger = logging.getLogger("voice-assistant-agent")
@@ -176,13 +175,6 @@ class PhoneAssistantAgent(Agent):
 server = AgentServer()
 
 
-def prewarm(proc: JobProcess) -> None:
-    proc.userdata["vad"] = silero.VAD.load()
-
-
-server.setup_fnc = prewarm
-
-
 async def _send_dtmf_once(room: rtc.Room, digit: str) -> None:
     dtmf_code_map = {
         "0": 0,
@@ -233,16 +225,12 @@ async def entrypoint(ctx: JobContext) -> None:
         except asyncio.TimeoutError:
             logger.info("No remote participant joined within 15s.")
 
-    # Stay silent while Securus announcement plays, then send DTMF digit once
     if SECURUS_DTMF_DIGIT:
         await asyncio.sleep(max(0.0, SECURUS_DTMF_DELAY_SEC))
         await _send_dtmf_once(ctx.room, SECURUS_DTMF_DIGIT)
 
     session = AgentSession(
-        vad=ctx.proc.userdata["vad"],
-        stt=deepgram.STT(),
-        llm=google.LLM(model=GEMINI_MODEL),
-        tts=deepgram.TTS(),
+        llm=google.realtime.RealtimeModel(),
     )
 
     await session.start(room=ctx.room, agent=PhoneAssistantAgent())

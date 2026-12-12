@@ -1,12 +1,12 @@
-app = "dmtf-test"
+App = "dmtf-test"
 primary_region = "sjc"
 
 [build]
   dockerfile = "Dockerfile"
 
 [processes]
-  app = "python test_hello.py start"
-  worker = "python test_hello.py start"
+  app = "python hello.py start"
+  worker = "python hello.py start"
 
 [[vm]]
   size = "shared-cpu-1x"

@@ -2,3 +2,5 @@ livekit
 livekit-agents>=1.2.0
 livekit-plugins-google>=1.2.0
 python-dotenv
+httpx
+

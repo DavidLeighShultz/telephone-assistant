@@ -1,13 +1,9 @@
-App = "dmtf-test"
+app = "telephone-assistant"
 primary_region = "sjc"
 
 [build]
-  dockerfile = "Dockerfile"
 
-[processes]
-  app = "python hello.py start"
-  worker = "python hello.py start"
-
-[[vm]]
-  size = "shared-cpu-1x"
-  memory = "1gb"
+[env]
+  SECURUS_DTMF_DIGIT = "1"
+  SECURUS_DTMF_DELAY_SEC = "20.0"
+  POST_DTMF_PAUSE_SEC = "7.0"

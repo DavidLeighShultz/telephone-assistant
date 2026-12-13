@@ -25,7 +25,7 @@ TOOL_SERVER_URL = os.getenv("TOOL_SERVER_URL", "").rstrip("/")
 TOOL_API_KEY = os.getenv("TOOL_API_KEY", "").strip()
 SECURUS_DTMF_DIGIT = os.getenv("SECURUS_DTMF_DIGIT", "1").strip()
 SECURUS_DTMF_DELAY_SEC = float(os.getenv("SECURUS_DTMF_DELAY_SEC", "20.0"))
-POST_DTMF_PAUSE_SEC = float(os.getenv("POST_DTMF_PAUSE_SEC", "5.0"))
+POST_DTMF_PAUSE_SEC = float(os.getenv("POST_DTMF_PAUSE_SEC", "7.0"))
 GEMINI_VOICE = "Kore"
 
 SYSTEM_INSTRUCTIONS = """
@@ -70,29 +70,19 @@ class PhoneAssistantAgent(Agent):
     async def get_quote(
         self,
         context: RunContext,
-        symbol: Annotated[str, "Stock ticker symbol, e.g., AAPL or GOOGL"],
+        symbol: Annotated[str, "Stock, index, commodity, or crypto symbol, e.g., AAPL, SPY, GC=F, or BTC-USD"],
     ) -> str:
-        """Look up a current stock quote."""
+        """Look up a current market quote for a stock, index, commodity, or cryptocurrency."""
         data = await _post_tool("/tools/get_quote", {"symbol": symbol})
-        return str(data.get("result", ""))
-
-    @function_tool
-    async def get_weather(
-        self,
-        context: RunContext,
-        location: Annotated[str, "City and state or location name"],
-    ) -> str:
-        """Look up current weather for a location."""
-        data = await _post_tool("/tools/get_weather", {"location": location})
         return str(data.get("result", ""))
 
     @function_tool
     async def get_news(
         self,
         context: RunContext,
-        topic: Annotated[str, "News topic or 'top headlines'"] = "top headlines",
+        topic: Annotated[str, "Market or news topic or 'top headlines'"] = "top headlines",
     ) -> str:
-        """Get recent news headlines."""
+        """Get recent market or general news headlines."""
         data = await _post_tool("/tools/get_news", {"topic": topic})
         return str(data.get("result", ""))
 
@@ -102,7 +92,7 @@ class PhoneAssistantAgent(Agent):
         context: RunContext,
         query: Annotated[str, "Search query"],
     ) -> str:
-        """Search the web for general information or current facts."""
+        """Search the web for general information, current temperature/weather, or current facts."""
         data = await _post_tool("/tools/web_search", {"query": query})
         return str(data.get("result", ""))
 

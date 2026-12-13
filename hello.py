@@ -22,6 +22,7 @@ from livekit.plugins import google
 load_dotenv()
 logger = logging.getLogger("voice-assistant-agent")
 
+BUILD_TAG = "delay-20-dtmf1-pause-7-v5"
 TOOL_SERVER_URL = os.getenv("TOOL_SERVER_URL", "").rstrip("/")
 TOOL_API_KEY = os.getenv("TOOL_API_KEY", "").strip()
 DTMF_DIGIT = "1"
@@ -52,7 +53,7 @@ def _headers() -> dict[str, str]:
 
 async def _post_tool(endpoint: str, payload: dict, timeout: float = 10.0) -> dict:
     if not TOOL_SERVER_URL:
-        logger.warning("TOOL_SERVER_URL is empty when calling %s", endpoint)
+        logger.warning("[%s] TOOL_SERVER_URL is empty when calling %s", BUILD_TAG, endpoint)
         return {"result": "Tool server URL is not configured."}
     url = f"{TOOL_SERVER_URL}{endpoint}"
     try:
@@ -61,7 +62,7 @@ async def _post_tool(endpoint: str, payload: dict, timeout: float = 10.0) -> dic
             resp.raise_for_status()
             return resp.json()
     except Exception as exc:
-        logger.warning("Tool call to %s (%s) failed: %s", endpoint, url, exc)
+        logger.warning("[%s] Tool call to %s (%s) failed: %s", BUILD_TAG, endpoint, url, exc)
         return {"result": "Sorry, that tool is temporarily unavailable."}
 
 
@@ -169,7 +170,7 @@ class PhoneAssistantAgent(Agent):
 server = AgentServer()
 
 
-async def _send_dtmf_once(room: rtc.Room, digit: str) -> None:
+async def _send_dtmf_once(room: rtc.Room, digit: str, call_start: float) -> None:
     dtmf_code_map = {
         "0": 0,
         "1": 1,
@@ -187,28 +188,11 @@ async def _send_dtmf_once(room: rtc.Room, digit: str) -> None:
     clean_digit = digit.strip()[:1]
     code = dtmf_code_map.get(clean_digit)
     if code is None or room.local_participant is None:
-        logger.warning("Invalid DTMF digit '%s' or local participant not ready.", digit)
+        logger.warning("[%s] Invalid DTMF digit '%s' or local participant not ready.", BUILD_TAG, digit)
         return
 
     await room.local_participant.publish_dtmf(code=code, digit=clean_digit)
-    logger.info("Sent DTMF digit '%s' once to accept call.", clean_digit)
-
-
-async def _speak_greeting(session: AgentSession, call_start: float) -> None:
-    await asyncio.sleep(1.0)
-    logger.info("Triggering initial greeting at %.2fs", time.monotonic() - call_start)
-    try:
-        await asyncio.wait_for(
-            session.generate_reply(instructions='Say only "Hello." and nothing else.'),
-            timeout=10.0,
-        )
-        logger.info("Initial greeting completed at %.2fs", time.monotonic() - call_start)
-    except Exception as exc:
-        logger.warning(
-            "Initial greeting failed or timed out at %.2fs: %s",
-            time.monotonic() - call_start,
-            exc,
-        )
+    logger.info("[%s] Sent DTMF digit '%s' at %.2fs.", BUILD_TAG, clean_digit, time.monotonic() - call_start)
 
 
 @server.rtc_session(agent_name="voice-assistant")
@@ -229,16 +213,14 @@ async def entrypoint(ctx: JobContext) -> None:
     ctx.add_shutdown_callback(record_call_duration)
 
     await ctx.connect()
-    logger.info(
-        "Room connected at %.2fs (DTMF_DELAY_SEC=%.1f, POST_DTMF_PAUSE_SEC=%.1f, TOOL_SERVER_URL=%s)",
-        time.monotonic() - call_start,
-        DTMF_DELAY_SEC,
-        POST_DTMF_PAUSE_SEC,
-        TOOL_SERVER_URL or "<empty>",
-    )
+    logger.info("[%s] Room connected at %.2fs", BUILD_TAG, time.monotonic() - call_start)
 
+    logger.info("[%s] Sleeping %.1fs before DTMF at %.2fs", BUILD_TAG, DTMF_DELAY_SEC, time.monotonic() - call_start)
     await asyncio.sleep(DTMF_DELAY_SEC)
-    await _send_dtmf_once(ctx.room, DTMF_DIGIT)
+
+    await _send_dtmf_once(ctx.room, DTMF_DIGIT, call_start)
+
+    logger.info("[%s] Sleeping %.1fs after DTMF at %.2fs", BUILD_TAG, POST_DTMF_PAUSE_SEC, time.monotonic() - call_start)
     await asyncio.sleep(POST_DTMF_PAUSE_SEC)
 
     session = AgentSession(
@@ -246,16 +228,18 @@ async def entrypoint(ctx: JobContext) -> None:
         user_away_timeout=USER_AWAY_TIMEOUT_SEC,
     )
 
-    logger.info("Starting AgentSession at %.2fs", time.monotonic() - call_start)
-    greeting_task = asyncio.create_task(_speak_greeting(session, call_start))
-
+    logger.info("[%s] Starting AgentSession at %.2fs", BUILD_TAG, time.monotonic() - call_start)
     await session.start(
         room=ctx.room,
         agent=PhoneAssistantAgent(),
         room_input_options=RoomInputOptions(close_on_disconnect=False),
     )
-    logger.info("AgentSession started at %.2fs", time.monotonic() - call_start)
-    await greeting_task
+
+    logger.info("[%s] Speaking Hello at %.2fs", BUILD_TAG, time.monotonic() - call_start)
+    await session.generate_reply(
+        instructions='Say only "Hello." and nothing else.'
+    )
+    logger.info("[%s] Greeting finished at %.2fs", BUILD_TAG, time.monotonic() - call_start)
 
 
 if __name__ == "__main__":

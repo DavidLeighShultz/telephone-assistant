@@ -6,7 +6,7 @@ primary_region = 'iad'
 [build]
 
 [processes]
-  app = 'python Hello.py start'
+  app = 'python hello.py start'
 
 [http_service]
   internal_port = 8080

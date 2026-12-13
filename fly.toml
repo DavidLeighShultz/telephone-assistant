@@ -1,9 +1,10 @@
+
 app = "telephone-assistant"
 primary_region = "sjc"
 
 [build]
 
 [env]
-  SECURUS_DTMF_DIGIT = "1"
-  SECURUS_DTMF_DELAY_SEC = "20.0"
+  DTMF_DIGIT = "1"
+  DTMF_DELAY_SEC = "20.0"
   POST_DTMF_PAUSE_SEC = "7.0"

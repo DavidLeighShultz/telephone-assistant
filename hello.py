@@ -24,9 +24,9 @@ logger = logging.getLogger("voice-assistant-agent")
 
 TOOL_SERVER_URL = os.getenv("TOOL_SERVER_URL", "").rstrip("/")
 TOOL_API_KEY = os.getenv("TOOL_API_KEY", "").strip()
-DTMF_DIGIT = os.getenv("DTMF_DIGIT", "1").strip()
-DTMF_DELAY_SEC = float(os.getenv("DTMF_DELAY_SEC", "20.0"))
-POST_DTMF_PAUSE_SEC = float(os.getenv("POST_DTMF_PAUSE_SEC", "7.0"))
+DTMF_DIGIT = "1"
+DTMF_DELAY_SEC = 20.0
+POST_DTMF_PAUSE_SEC = 7.0
 USER_AWAY_TIMEOUT_SEC = float(os.getenv("USER_AWAY_TIMEOUT_SEC", "900.0"))
 GEMINI_VOICE = "Kore"
 
@@ -204,7 +204,11 @@ async def _speak_greeting(session: AgentSession, call_start: float) -> None:
         )
         logger.info("Initial greeting completed at %.2fs", time.monotonic() - call_start)
     except Exception as exc:
-        logger.warning("Initial greeting failed or timed out at %.2fs: %s", time.monotonic() - call_start, exc)
+        logger.warning(
+            "Initial greeting failed or timed out at %.2fs: %s",
+            time.monotonic() - call_start,
+            exc,
+        )
 
 
 @server.rtc_session(agent_name="voice-assistant")
@@ -233,10 +237,9 @@ async def entrypoint(ctx: JobContext) -> None:
         TOOL_SERVER_URL or "<empty>",
     )
 
-    if DTMF_DIGIT:
-        await asyncio.sleep(max(0.0, DTMF_DELAY_SEC))
-        await _send_dtmf_once(ctx.room, DTMF_DIGIT)
-        await asyncio.sleep(max(0.0, POST_DTMF_PAUSE_SEC))
+    await asyncio.sleep(DTMF_DELAY_SEC)
+    await _send_dtmf_once(ctx.room, DTMF_DIGIT)
+    await asyncio.sleep(POST_DTMF_PAUSE_SEC)
 
     session = AgentSession(
         llm=google.realtime.RealtimeModel(voice=GEMINI_VOICE),

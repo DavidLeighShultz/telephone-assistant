@@ -22,7 +22,7 @@ from livekit.plugins import google
 load_dotenv()
 logger = logging.getLogger("voice-assistant-agent")
 
-BUILD_TAG = "delay-20-dtmf1-pause-7-v6"
+BUILD_TAG = "delay-20-dtmf1-pause-7-v7"
 TOOL_SERVER_URL = os.getenv("TOOL_SERVER_URL", "").rstrip("/")
 TOOL_API_KEY = os.getenv("TOOL_API_KEY", "").strip()
 DTMF_DIGIT = "1"
@@ -31,7 +31,7 @@ POST_DTMF_PAUSE_SEC = 7.0
 USER_AWAY_TIMEOUT_SEC = float(os.getenv("USER_AWAY_TIMEOUT_SEC", "900.0"))
 GEMINI_VOICE = "Kore"
 
-print(f"[{BUILD_TAG}] MODULE LOADED from {os.path.abspath(__file__)}", flush=True)
+print(f"[{BUILD_TAG}] MODULE LOADED from {os.path.abspath(__file__)} | TOOL_SERVER_URL={TOOL_SERVER_URL}", flush=True)
 
 SYSTEM_INSTRUCTIONS = """
 You are a helpful, voice-only phone assistant speaking with a single user.
@@ -55,16 +55,19 @@ def _headers() -> dict[str, str]:
 
 async def _post_tool(endpoint: str, payload: dict, timeout: float = 10.0) -> dict:
     if not TOOL_SERVER_URL:
-        logger.warning("[%s] TOOL_SERVER_URL is empty when calling %s", BUILD_TAG, endpoint)
+        print(f"[{BUILD_TAG}] TOOL_SERVER_URL is empty when calling {endpoint}", flush=True)
         return {"result": "Tool server URL is not configured."}
     url = f"{TOOL_SERVER_URL}{endpoint}"
+    print(f"[{BUILD_TAG}] Calling tool {endpoint} payload={payload}", flush=True)
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
             resp = await client.post(url, json=payload, headers=_headers())
             resp.raise_for_status()
-            return resp.json()
+            data = resp.json()
+            print(f"[{BUILD_TAG}] Tool {endpoint} status={resp.status_code} result={str(data.get('result', ''))[:200]}", flush=True)
+            return data
     except Exception as exc:
-        logger.warning("[%s] Tool call to %s (%s) failed: %s", BUILD_TAG, endpoint, url, exc)
+        print(f"[{BUILD_TAG}] Tool call to {endpoint} ({url}) failed: {exc}", flush=True)
         return {"result": "Sorry, that tool is temporarily unavailable."}
 
 

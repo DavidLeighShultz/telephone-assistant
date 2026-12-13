@@ -194,6 +194,19 @@ async def _send_dtmf_once(room: rtc.Room, digit: str) -> None:
     logger.info("Sent DTMF digit '%s' once to accept call.", clean_digit)
 
 
+async def _speak_greeting(session: AgentSession, call_start: float) -> None:
+    await asyncio.sleep(1.0)
+    logger.info("Triggering initial greeting at %.2fs", time.monotonic() - call_start)
+    try:
+        await asyncio.wait_for(
+            session.generate_reply(instructions='Say only "Hello." and nothing else.'),
+            timeout=10.0,
+        )
+        logger.info("Initial greeting completed at %.2fs", time.monotonic() - call_start)
+    except Exception as exc:
+        logger.warning("Initial greeting failed or timed out at %.2fs: %s", time.monotonic() - call_start, exc)
+
+
 @server.rtc_session(agent_name="voice-assistant")
 async def entrypoint(ctx: JobContext) -> None:
     call_start = time.monotonic()
@@ -230,17 +243,16 @@ async def entrypoint(ctx: JobContext) -> None:
         user_away_timeout=USER_AWAY_TIMEOUT_SEC,
     )
 
+    logger.info("Starting AgentSession at %.2fs", time.monotonic() - call_start)
+    greeting_task = asyncio.create_task(_speak_greeting(session, call_start))
+
     await session.start(
         room=ctx.room,
         agent=PhoneAssistantAgent(),
         room_input_options=RoomInputOptions(close_on_disconnect=False),
     )
-
-    await asyncio.sleep(1.0)
-    logger.info("Triggering initial greeting at %.2fs", time.monotonic() - call_start)
-    await session.generate_reply(
-        instructions='Say only "Hello." and nothing else.'
-    )
+    logger.info("AgentSession started at %.2fs", time.monotonic() - call_start)
+    await greeting_task
 
 
 if __name__ == "__main__":

@@ -2,183 +2,229 @@ import asyncio
 import logging
 import os
 import time
+from typing import Annotated
 
+import httpx
 from dotenv import load_dotenv
 from livekit import rtc
 from livekit.agents import (
-    AutoSubscribe,
+    Agent,
+    AgentServer,
+    AgentSession,
     JobContext,
-    WorkerOptions,
+    RunContext,
     cli,
+    function_tool,
 )
 from livekit.plugins import google
 
 load_dotenv()
-logger = logging.getLogger("dtmf-test-worker")
+logger = logging.getLogger("voice-assistant-agent")
 
-AGENT_NAME = os.getenv("LIVEKIT_AGENT_NAME", "voice-assistant").strip() or "voice-assistant"
-DTMF_DIGIT = os.getenv("DTMF_DIGIT", "1").strip() or "1"
+TOOL_SERVER_URL = os.getenv("TOOL_SERVER_URL", "").rstrip("/")
+TOOL_API_KEY = os.getenv("TOOL_API_KEY", "").strip()
+DTMF_DIGIT = os.getenv("DTMF_DIGIT", "1").strip()
 DTMF_DELAY_SEC = float(os.getenv("DTMF_DELAY_SEC", "20.0"))
-POST_DTMF_PAUSE_SEC = float(os.getenv("POST_DTMF_PAUSE_SEC", "5.0"))
-GREETING_TEXT = "Hello."
+POST_DTMF_PAUSE_SEC = float(os.getenv("POST_DTMF_PAUSE_SEC", "7.0"))
+GEMINI_VOICE = "Kore"
 
-DTMF_CODE_MAP = {
-    "0": 0,
-    "1": 1,
-    "2": 2,
-    "3": 3,
-    "4": 4,
-    "5": 5,
-    "6": 6,
-    "7": 7,
-    "8": 8,
-    "9": 9,
-    "*": 10,
-    "#": 11,
-}
+SYSTEM_INSTRUCTIONS = """
+You are a helpful, voice-only phone assistant speaking with a single user.
+Follow these strict rules at all times:
+1. Keep replies concise, natural, human-like, and easy to listen to over a phone call. No robotic menus, IVR prompts, markdown, bullet points, or long lists unless asked.
+2. Never ask the caller to press keypad buttons. All interaction after call acceptance is strictly voice-only, and no additional DTMF tones are ever sent after accepting the call.
+3. Before sending any email, ALWAYS read back the recipient address, subject, and message summary and ask for explicit confirmation ("Should I send this email now?"). Only call send_email after the user confirms.
+4. Before moving any email to trash, ALWAYS read back the sender, subject, and message ID and ask for explicit confirmation ("Should I move this email to trash?"). Only call trash_email after the user confirms.
+5. Before sending any SMS text message, ALWAYS read back the recipient phone number and plain-text message (with no URLs) and ask for explicit confirmation ("Should I send this text message now?"). Only call send_sms after the user confirms.
+6. When the user asks how much time they have left, how many minutes remain, or about monthly usage, always call get_usage and read the result clearly.
+7. If remaining minutes are below 200 at the start of a call, briefly mention how many minutes remain right after greeting the caller.
+"""
 
 
-async def _stream_silence(
-    audio_source: rtc.AudioSource,
-    speaking_event: asyncio.Event,
-    sample_rate: int = 48000,
-    num_channels: int = 1,
-) -> None:
-    """Streams lightweight 20ms silent PCM frames when not speaking."""
-    frame_duration = 0.02
-    samples_per_channel = int(sample_rate * frame_duration)
-    silent_bytes = b"\x00\x00" * (samples_per_channel * num_channels)
-    frame = rtc.AudioFrame(
-        data=silent_bytes,
-        sample_rate=sample_rate,
-        num_channels=num_channels,
-        samples_per_channel=samples_per_channel,
-    )
-
-    while True:
-        if speaking_event.is_set():
-            await asyncio.sleep(frame_duration)
-            continue
-        await audio_source.capture_frame(frame)
-        await asyncio.sleep(frame_duration)
+def _headers() -> dict[str, str]:
+    headers = {"Content-Type": "application/json"}
+    if TOOL_API_KEY:
+        headers["x-api-key"] = TOOL_API_KEY
+    return headers
 
 
-async def _speak_text_once(
-    audio_source: rtc.AudioSource,
-    text: str,
-    speaking_event: asyncio.Event,
-    sample_rate: int = 48000,
-) -> None:
-    """Synthesizes short spoken text via Google TTS at 48kHz and pushes audio frames."""
-    tts = google.TTS(sample_rate=sample_rate)
-    speaking_event.set()
+async def _post_tool(endpoint: str, payload: dict, timeout: float = 10.0) -> dict:
+    if not TOOL_SERVER_URL:
+        return {"result": "Tool server URL is not configured."}
+    url = f"{TOOL_SERVER_URL}{endpoint}"
     try:
-        async for audio_event in tts.synthesize(text):
-            if audio_event.frame is not None:
-                await audio_source.capture_frame(audio_event.frame)
-    finally:
-        speaking_event.clear()
-        await tts.aclose()
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            resp = await client.post(url, json=payload, headers=_headers())
+            resp.raise_for_status()
+            return resp.json()
+    except Exception as exc:
+        logger.warning("Tool call to %s failed: %s", endpoint, exc)
+        return {"result": "Sorry, that tool is temporarily unavailable."}
 
 
-async def _send_dtmf_pause_and_greet(
-    room: rtc.Room,
-    audio_source: rtc.AudioSource,
-    speaking_event: asyncio.Event,
-    sample_rate: int,
-    digit: str,
-    delay_sec: float,
-    pause_sec: float,
-    greeting: str,
-) -> None:
-    code = DTMF_CODE_MAP.get(digit)
-    if code is None:
-        logger.warning("Unsupported DTMF digit '%s'; skipping.", digit)
+class PhoneAssistantAgent(Agent):
+    def __init__(self) -> None:
+        super().__init__(instructions=SYSTEM_INSTRUCTIONS)
+
+    @function_tool
+    async def get_quote(
+        self,
+        context: RunContext,
+        symbol: Annotated[str, "Stock, index, commodity, or crypto symbol, e.g., AAPL, SPY, GC=F, or BTC-USD"],
+    ) -> str:
+        """Look up a current market quote for a stock, index, commodity, or cryptocurrency."""
+        data = await _post_tool("/tools/get_quote", {"symbol": symbol})
+        return str(data.get("result", ""))
+
+    @function_tool
+    async def get_news(
+        self,
+        context: RunContext,
+        topic: Annotated[str, "Market or news topic or 'top headlines'"] = "top headlines",
+    ) -> str:
+        """Get recent market or general news headlines."""
+        data = await _post_tool("/tools/get_news", {"topic": topic})
+        return str(data.get("result", ""))
+
+    @function_tool
+    async def web_search(
+        self,
+        context: RunContext,
+        query: Annotated[str, "Search query"],
+    ) -> str:
+        """Search the web for general information, current temperature/weather, or current facts."""
+        data = await _post_tool("/tools/web_search", {"query": query})
+        return str(data.get("result", ""))
+
+    @function_tool
+    async def read_emails(
+        self,
+        context: RunContext,
+        max_results: Annotated[int, "Number of emails to read (1 to 10)"] = 5,
+        query: Annotated[str, "Gmail search query, e.g. is:unread"] = "is:unread",
+    ) -> str:
+        """Read recent emails from Gmail."""
+        data = await _post_tool(
+            "/tools/read_emails", {"max_results": max_results, "query": query}
+        )
+        return str(data.get("result", ""))
+
+    @function_tool
+    async def send_email(
+        self,
+        context: RunContext,
+        to: Annotated[str, "Recipient email address"],
+        subject: Annotated[str, "Email subject line"],
+        body: Annotated[str, "Email message body"],
+    ) -> str:
+        """Send an email via Gmail. Only call after the user explicitly confirms."""
+        data = await _post_tool(
+            "/tools/send_email", {"to": to, "subject": subject, "body": body}
+        )
+        return str(data.get("result", ""))
+
+    @function_tool
+    async def trash_email(
+        self,
+        context: RunContext,
+        message_id: Annotated[str, "Gmail message ID returned by read_emails"],
+    ) -> str:
+        """Move a Gmail message to Trash. Only call after explicit user confirmation."""
+        data = await _post_tool("/tools/trash_email", {"message_id": message_id})
+        return str(data.get("result", ""))
+
+    @function_tool
+    async def send_sms(
+        self,
+        context: RunContext,
+        phone: Annotated[str, "Recipient phone number in E.164 format, e.g. +15551234567"],
+        message: Annotated[str, "Plain-text SMS message body with no URLs"],
+    ) -> str:
+        """Send an SMS text message. Only call after the user explicitly confirms."""
+        data = await _post_tool(
+            "/tools/send_sms", {"phone": phone, "message": message}
+        )
+        return str(data.get("result", ""))
+
+    @function_tool
+    async def read_sms(
+        self,
+        context: RunContext,
+        max_results: Annotated[int, "Number of recent SMS messages to read (1 to 10)"] = 5,
+    ) -> str:
+        """Read recent incoming SMS messages forwarded from FlyNumber."""
+        data = await _post_tool("/tools/read_sms", {"max_results": max_results})
+        return str(data.get("result", ""))
+
+    @function_tool
+    async def get_usage(self, context: RunContext) -> str:
+        """Check how many monthly minutes have been used and how many remain."""
+        data = await _post_tool("/tools/get_usage", {})
+        return str(data.get("result", ""))
+
+
+server = AgentServer()
+
+
+async def _send_dtmf_once(room: rtc.Room, digit: str) -> None:
+    dtmf_code_map = {
+        "0": 0,
+        "1": 1,
+        "2": 2,
+        "3": 3,
+        "4": 4,
+        "5": 5,
+        "6": 6,
+        "7": 7,
+        "8": 8,
+        "9": 9,
+        "*": 10,
+        "#": 11,
+    }
+    clean_digit = digit.strip()[:1]
+    code = dtmf_code_map.get(clean_digit)
+    if code is None or room.local_participant is None:
+        logger.warning("Invalid DTMF digit '%s' or local participant not ready.", digit)
         return
 
-    if delay_sec > 0:
-        logger.info("Waiting %.1fs before sending DTMF '%s'...", delay_sec, digit)
-        await asyncio.sleep(delay_sec)
-
-    if room.local_participant is None:
-        logger.warning("Local participant not available; could not send DTMF '%s'.", digit)
-        return
-
-    await room.local_participant.publish_dtmf(code=code, digit=digit)
-    logger.info("Sent DTMF '%s' (code=%d) once in room '%s'.", digit, code, room.name)
-
-    if pause_sec > 0:
-        logger.info("Pausing %.1fs after DTMF before greeting...", pause_sec)
-        await asyncio.sleep(pause_sec)
-
-    logger.info("Speaking greeting: %s", greeting)
-    await _speak_text_once(audio_source, greeting, speaking_event, sample_rate=sample_rate)
-    logger.info("Greeting finished.")
+    await room.local_participant.publish_dtmf(code=code, digit=clean_digit)
+    logger.info("Sent DTMF digit '%s' once to accept call.", clean_digit)
 
 
+@server.rtc_session(agent_name="voice-assistant")
 async def entrypoint(ctx: JobContext) -> None:
-    start_ts = time.monotonic()
-    await ctx.connect(auto_subscribe=AutoSubscribe.AUDIO_ONLY)
+    call_start = time.monotonic()
+    logged_usage = False
 
-    if not ctx.room.remote_participants:
-        try:
-            await asyncio.wait_for(ctx.wait_for_participant(), timeout=25.0)
-        except asyncio.TimeoutError:
-            logger.info("No remote participant joined within 25s.")
+    async def record_call_duration() -> None:
+        nonlocal logged_usage
+        if logged_usage:
             return
-
-    sample_rate = 48000
-    num_channels = 1
-    speaking_event = asyncio.Event()
-    audio_source = rtc.AudioSource(sample_rate=sample_rate, num_channels=num_channels)
-    track = rtc.LocalAudioTrack.create_audio_track("dtmf-test-audio", audio_source)
-    await ctx.room.local_participant.publish_track(
-        track,
-        rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_MICROPHONE),
-    )
-
-    audio_task = asyncio.create_task(
-        _stream_silence(
-            audio_source=audio_source,
-            speaking_event=speaking_event,
-            sample_rate=sample_rate,
-            num_channels=num_channels,
+        logged_usage = True
+        elapsed_minutes = max(0.1, (time.monotonic() - call_start) / 60.0)
+        await _post_tool(
+            "/tools/log_call", {"minutes": round(elapsed_minutes, 2)}, timeout=5.0
         )
-    )
-    flow_task = asyncio.create_task(
-        _send_dtmf_pause_and_greet(
-            ctx.room,
-            audio_source,
-            speaking_event,
-            sample_rate,
-            DTMF_DIGIT,
-            DTMF_DELAY_SEC,
-            POST_DTMF_PAUSE_SEC,
-            GREETING_TEXT,
-        )
+
+    ctx.add_shutdown_callback(record_call_duration)
+
+    await ctx.connect()
+
+    session = AgentSession(
+        llm=google.realtime.RealtimeModel(voice=GEMINI_VOICE),
     )
 
-    disconnected_event = asyncio.Event()
+    await session.start(room=ctx.room, agent=PhoneAssistantAgent())
 
-    @ctx.room.on("disconnected")
-    def _on_disconnected(*_args) -> None:
-        disconnected_event.set()
+    if DTMF_DIGIT:
+        await asyncio.sleep(max(0.0, DTMF_DELAY_SEC))
+        await _send_dtmf_once(ctx.room, DTMF_DIGIT)
+        await asyncio.sleep(max(0.0, POST_DTMF_PAUSE_SEC))
 
-    try:
-        await disconnected_event.wait()
-    finally:
-        for task in (flow_task, audio_task):
-            if not task.done():
-                task.cancel()
-        await asyncio.gather(flow_task, audio_task, return_exceptions=True)
-        elapsed = time.monotonic() - start_ts
-        logger.info("Call finished in %.1fs for room '%s'.", elapsed, ctx.room.name)
+    await session.generate_reply(
+        instructions='Say only "Hello." and nothing else.'
+    )
 
 
 if __name__ == "__main__":
-    cli.run_app(
-        WorkerOptions(
-            entrypoint_fnc=entrypoint,
-            agent_name=AGENT_NAME,
-        )
-    )
+    cli.run_app(server)

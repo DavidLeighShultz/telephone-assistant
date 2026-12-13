@@ -372,3 +372,10 @@ async def log_call(request: Request):
     minutes = float(body.get("minutes", 0.0))
     info = add_minutes(minutes)
     return JSONResponse({"result": "ok", "usage": info})
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    port = int(os.getenv("PORT", "8080"))
+    uvicorn.run(app, host="0.0.0.0", port=port)

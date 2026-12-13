@@ -52,6 +52,7 @@ def _headers() -> dict[str, str]:
 
 async def _post_tool(endpoint: str, payload: dict, timeout: float = 10.0) -> dict:
     if not TOOL_SERVER_URL:
+        logger.warning("TOOL_SERVER_URL is empty when calling %s", endpoint)
         return {"result": "Tool server URL is not configured."}
     url = f"{TOOL_SERVER_URL}{endpoint}"
     try:
@@ -60,7 +61,7 @@ async def _post_tool(endpoint: str, payload: dict, timeout: float = 10.0) -> dic
             resp.raise_for_status()
             return resp.json()
     except Exception as exc:
-        logger.warning("Tool call to %s failed: %s", endpoint, exc)
+        logger.warning("Tool call to %s (%s) failed: %s", endpoint, url, exc)
         return {"result": "Sorry, that tool is temporarily unavailable."}
 
 
@@ -211,6 +212,13 @@ async def entrypoint(ctx: JobContext) -> None:
     ctx.add_shutdown_callback(record_call_duration)
 
     await ctx.connect()
+    logger.info(
+        "Room connected at %.2fs (DTMF_DELAY_SEC=%.1f, POST_DTMF_PAUSE_SEC=%.1f, TOOL_SERVER_URL=%s)",
+        time.monotonic() - call_start,
+        DTMF_DELAY_SEC,
+        POST_DTMF_PAUSE_SEC,
+        TOOL_SERVER_URL or "<empty>",
+    )
 
     session = AgentSession(
         llm=google.realtime.RealtimeModel(voice=GEMINI_VOICE),
@@ -228,6 +236,7 @@ async def entrypoint(ctx: JobContext) -> None:
         await _send_dtmf_once(ctx.room, DTMF_DIGIT)
         await asyncio.sleep(max(0.0, POST_DTMF_PAUSE_SEC))
 
+    logger.info("Triggering initial greeting at %.2fs", time.monotonic() - call_start)
     await session.generate_reply(
         instructions='Say only "Hello." and nothing else.'
     )

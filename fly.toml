@@ -1,26 +1,19 @@
-# fly.toml app configuration file generated for telephone-assistant-tools on 2026-12-13T02:53:43Z
-#
-# See https://docs.fly.io/reference/configuration for information about how to use this file.
-#
+# fly.toml app configuration file for telephone-assistant
 
-app = 'telephone-assistant-tools'
+app = 'telephone-assistant'
 primary_region = 'iad'
 
 [build]
-[env]
-  DTMF_DELAY_SEC = '20.0'
-  DTMF_DIGIT = '1'
-  POST_DTMF_PAUSE_SEC = '7.0'
 
 [processes]
-  app = 'python tool_server.py'
+  app = 'python Hello.py start'
 
 [http_service]
   internal_port = 8080
   force_https = true
-  auto_stop_machines = 'stop'
+  auto_stop_machines = 'off'
   auto_start_machines = true
-  min_machines_running = 0
+  min_machines_running = 1
   processes = ['app']
 
 [[vm]]

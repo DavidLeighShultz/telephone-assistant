@@ -22,7 +22,7 @@ from livekit.plugins import google
 load_dotenv()
 logger = logging.getLogger("voice-assistant-agent")
 
-BUILD_TAG = "delay-20-dtmf1-pause-7-v5"
+BUILD_TAG = "delay-20-dtmf1-pause-7-v6"
 TOOL_SERVER_URL = os.getenv("TOOL_SERVER_URL", "").rstrip("/")
 TOOL_API_KEY = os.getenv("TOOL_API_KEY", "").strip()
 DTMF_DIGIT = "1"
@@ -30,6 +30,8 @@ DTMF_DELAY_SEC = 20.0
 POST_DTMF_PAUSE_SEC = 7.0
 USER_AWAY_TIMEOUT_SEC = float(os.getenv("USER_AWAY_TIMEOUT_SEC", "900.0"))
 GEMINI_VOICE = "Kore"
+
+print(f"[{BUILD_TAG}] MODULE LOADED from {os.path.abspath(__file__)}", flush=True)
 
 SYSTEM_INSTRUCTIONS = """
 You are a helpful, voice-only phone assistant speaking with a single user.
@@ -188,11 +190,11 @@ async def _send_dtmf_once(room: rtc.Room, digit: str, call_start: float) -> None
     clean_digit = digit.strip()[:1]
     code = dtmf_code_map.get(clean_digit)
     if code is None or room.local_participant is None:
-        logger.warning("[%s] Invalid DTMF digit '%s' or local participant not ready.", BUILD_TAG, digit)
+        print(f"[{BUILD_TAG}] Invalid DTMF digit '{digit}' or local participant not ready.", flush=True)
         return
 
     await room.local_participant.publish_dtmf(code=code, digit=clean_digit)
-    logger.info("[%s] Sent DTMF digit '%s' at %.2fs.", BUILD_TAG, clean_digit, time.monotonic() - call_start)
+    print(f"[{BUILD_TAG}] Sent DTMF digit '{clean_digit}' at {time.monotonic() - call_start:.2f}s", flush=True)
 
 
 @server.rtc_session(agent_name="voice-assistant")
@@ -213,14 +215,14 @@ async def entrypoint(ctx: JobContext) -> None:
     ctx.add_shutdown_callback(record_call_duration)
 
     await ctx.connect()
-    logger.info("[%s] Room connected at %.2fs", BUILD_TAG, time.monotonic() - call_start)
+    print(f"[{BUILD_TAG}] Room connected at {time.monotonic() - call_start:.2f}s", flush=True)
 
-    logger.info("[%s] Sleeping %.1fs before DTMF at %.2fs", BUILD_TAG, DTMF_DELAY_SEC, time.monotonic() - call_start)
+    print(f"[{BUILD_TAG}] Sleeping {DTMF_DELAY_SEC:.1f}s before DTMF at {time.monotonic() - call_start:.2f}s", flush=True)
     await asyncio.sleep(DTMF_DELAY_SEC)
 
     await _send_dtmf_once(ctx.room, DTMF_DIGIT, call_start)
 
-    logger.info("[%s] Sleeping %.1fs after DTMF at %.2fs", BUILD_TAG, POST_DTMF_PAUSE_SEC, time.monotonic() - call_start)
+    print(f"[{BUILD_TAG}] Sleeping {POST_DTMF_PAUSE_SEC:.1f}s after DTMF at {time.monotonic() - call_start:.2f}s", flush=True)
     await asyncio.sleep(POST_DTMF_PAUSE_SEC)
 
     session = AgentSession(
@@ -228,18 +230,18 @@ async def entrypoint(ctx: JobContext) -> None:
         user_away_timeout=USER_AWAY_TIMEOUT_SEC,
     )
 
-    logger.info("[%s] Starting AgentSession at %.2fs", BUILD_TAG, time.monotonic() - call_start)
+    print(f"[{BUILD_TAG}] Starting AgentSession at {time.monotonic() - call_start:.2f}s", flush=True)
     await session.start(
         room=ctx.room,
         agent=PhoneAssistantAgent(),
         room_input_options=RoomInputOptions(close_on_disconnect=False),
     )
 
-    logger.info("[%s] Speaking Hello at %.2fs", BUILD_TAG, time.monotonic() - call_start)
+    print(f"[{BUILD_TAG}] Speaking Hello at {time.monotonic() - call_start:.2f}s", flush=True)
     await session.generate_reply(
         instructions='Say only "Hello." and nothing else.'
     )
-    logger.info("[%s] Greeting finished at %.2fs", BUILD_TAG, time.monotonic() - call_start)
+    print(f"[{BUILD_TAG}] Greeting finished at {time.monotonic() - call_start:.2f}s", flush=True)
 
 
 if __name__ == "__main__":

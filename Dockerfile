@@ -12,4 +12,4 @@ RUN pip install --upgrade pip && pip install -r requirements.txt
 
 COPY . .
 
-CMD ["python", "tool_server.py"]
+CMD ["python", "Hello.py", "start"]

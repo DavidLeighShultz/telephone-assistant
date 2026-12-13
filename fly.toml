@@ -1,10 +1,26 @@
+# fly.toml app configuration file generated for telephone-assistant on 2026-12-13T02:44:33Z
+#
+# See https://docs.fly.io/reference/configuration for information about how to use this file.
+#
 
-app = "telephone-assistant"
-primary_region = "sjc"
+app = 'telephone-assistant'
+primary_region = 'iad'
 
 [build]
-
 [env]
-  DTMF_DIGIT = "1"
-  DTMF_DELAY_SEC = "20.0"
-  POST_DTMF_PAUSE_SEC = "7.0"
+  DTMF_DELAY_SEC = '20.0'
+  DTMF_DIGIT = '1'
+  POST_DTMF_PAUSE_SEC = '7.0'
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = 'stop'
+  auto_start_machines = true
+  min_machines_running = 0
+  processes = ['app']
+
+[[vm]]
+  memory = '256mb'
+  cpu_kind = 'shared'
+  cpus = 1

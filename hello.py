@@ -23,8 +23,8 @@ logger = logging.getLogger("voice-assistant-agent")
 
 TOOL_SERVER_URL = os.getenv("TOOL_SERVER_URL", "").rstrip("/")
 TOOL_API_KEY = os.getenv("TOOL_API_KEY", "").strip()
-SECURUS_DTMF_DIGIT = os.getenv("SECURUS_DTMF_DIGIT", "1").strip()
-SECURUS_DTMF_DELAY_SEC = float(os.getenv("SECURUS_DTMF_DELAY_SEC", "20.0"))
+DTMF_DIGIT = os.getenv("DTMF_DIGIT", "1").strip()
+DTMF_DELAY_SEC = float(os.getenv("DTMF_DELAY_SEC", "20.0"))
 POST_DTMF_PAUSE_SEC = float(os.getenv("POST_DTMF_PAUSE_SEC", "7.0"))
 GEMINI_VOICE = "Kore"
 
@@ -216,9 +216,9 @@ async def entrypoint(ctx: JobContext) -> None:
 
     await session.start(room=ctx.room, agent=PhoneAssistantAgent())
 
-    if SECURUS_DTMF_DIGIT:
-        await asyncio.sleep(max(0.0, SECURUS_DTMF_DELAY_SEC))
-        await _send_dtmf_once(ctx.room, SECURUS_DTMF_DIGIT)
+    if DTMF_DIGIT:
+        await asyncio.sleep(max(0.0, DTMF_DELAY_SEC))
+        await _send_dtmf_once(ctx.room, DTMF_DIGIT)
         await asyncio.sleep(max(0.0, POST_DTMF_PAUSE_SEC))
 
     await session.generate_reply(

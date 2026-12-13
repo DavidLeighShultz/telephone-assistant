@@ -220,6 +220,11 @@ async def entrypoint(ctx: JobContext) -> None:
         TOOL_SERVER_URL or "<empty>",
     )
 
+    if DTMF_DIGIT:
+        await asyncio.sleep(max(0.0, DTMF_DELAY_SEC))
+        await _send_dtmf_once(ctx.room, DTMF_DIGIT)
+        await asyncio.sleep(max(0.0, POST_DTMF_PAUSE_SEC))
+
     session = AgentSession(
         llm=google.realtime.RealtimeModel(voice=GEMINI_VOICE),
         user_away_timeout=USER_AWAY_TIMEOUT_SEC,
@@ -231,11 +236,7 @@ async def entrypoint(ctx: JobContext) -> None:
         room_input_options=RoomInputOptions(close_on_disconnect=False),
     )
 
-    if DTMF_DIGIT:
-        await asyncio.sleep(max(0.0, DTMF_DELAY_SEC))
-        await _send_dtmf_once(ctx.room, DTMF_DIGIT)
-        await asyncio.sleep(max(0.0, POST_DTMF_PAUSE_SEC))
-
+    await asyncio.sleep(1.0)
     logger.info("Triggering initial greeting at %.2fs", time.monotonic() - call_start)
     await session.generate_reply(
         instructions='Say only "Hello." and nothing else.'

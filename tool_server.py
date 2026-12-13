@@ -6,6 +6,7 @@ import urllib.parse
 import urllib.request
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel
+import uvicorn
 
 app = FastAPI(title="Voice Assistant Tool Server")
 
@@ -171,3 +172,8 @@ def log_call(req: LogCallRequest, x_api_key: str | None = Header(default=None)):
 @app.get("/health")
 def health():
     return {"status": "ok", "timestamp": int(time.time())}
+
+
+if __name__ == "__main__":
+    port = int(os.getenv("PORT", "8080"))
+    uvicorn.run(app, host="0.0.0.0", port=port)

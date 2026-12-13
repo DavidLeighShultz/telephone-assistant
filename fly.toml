@@ -12,6 +12,9 @@ primary_region = 'iad'
   DTMF_DIGIT = '1'
   POST_DTMF_PAUSE_SEC = '7.0'
 
+[processes]
+  app = 'python tool_server.py'
+
 [http_service]
   internal_port = 8080
   force_https = true

@@ -12,6 +12,7 @@ from livekit.agents import (
     AgentServer,
     AgentSession,
     JobContext,
+    RoomInputOptions,
     RunContext,
     cli,
     function_tool,
@@ -26,6 +27,7 @@ TOOL_API_KEY = os.getenv("TOOL_API_KEY", "").strip()
 DTMF_DIGIT = os.getenv("DTMF_DIGIT", "1").strip()
 DTMF_DELAY_SEC = float(os.getenv("DTMF_DELAY_SEC", "20.0"))
 POST_DTMF_PAUSE_SEC = float(os.getenv("POST_DTMF_PAUSE_SEC", "7.0"))
+USER_AWAY_TIMEOUT_SEC = float(os.getenv("USER_AWAY_TIMEOUT_SEC", "900.0"))
 GEMINI_VOICE = "Kore"
 
 SYSTEM_INSTRUCTIONS = """
@@ -212,9 +214,14 @@ async def entrypoint(ctx: JobContext) -> None:
 
     session = AgentSession(
         llm=google.realtime.RealtimeModel(voice=GEMINI_VOICE),
+        user_away_timeout=USER_AWAY_TIMEOUT_SEC,
     )
 
-    await session.start(room=ctx.room, agent=PhoneAssistantAgent())
+    await session.start(
+        room=ctx.room,
+        agent=PhoneAssistantAgent(),
+        room_input_options=RoomInputOptions(close_on_disconnect=False),
+    )
 
     if DTMF_DIGIT:
         await asyncio.sleep(max(0.0, DTMF_DELAY_SEC))

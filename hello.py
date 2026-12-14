@@ -22,7 +22,7 @@ from livekit.plugins import google
 load_dotenv()
 logger = logging.getLogger("voice-assistant-agent")
 
-BUILD_TAG = "delay-20-dtmf1-pause-7-v7"
+BUILD_TAG = "delay-20-dtmf1-pause-7-v9"
 TOOL_SERVER_URL = os.getenv("TOOL_SERVER_URL", "").rstrip("/")
 TOOL_API_KEY = os.getenv("TOOL_API_KEY", "").strip()
 DTMF_DIGIT = "1"
@@ -220,6 +220,11 @@ async def entrypoint(ctx: JobContext) -> None:
     await ctx.connect()
     print(f"[{BUILD_TAG}] Room connected at {time.monotonic() - call_start:.2f}s", flush=True)
 
+    session = AgentSession(
+        llm=google.realtime.RealtimeModel(voice=GEMINI_VOICE),
+        user_away_timeout=USER_AWAY_TIMEOUT_SEC,
+    )
+
     print(f"[{BUILD_TAG}] Sleeping {DTMF_DELAY_SEC:.1f}s before DTMF at {time.monotonic() - call_start:.2f}s", flush=True)
     await asyncio.sleep(DTMF_DELAY_SEC)
 
@@ -227,11 +232,6 @@ async def entrypoint(ctx: JobContext) -> None:
 
     print(f"[{BUILD_TAG}] Sleeping {POST_DTMF_PAUSE_SEC:.1f}s after DTMF at {time.monotonic() - call_start:.2f}s", flush=True)
     await asyncio.sleep(POST_DTMF_PAUSE_SEC)
-
-    session = AgentSession(
-        llm=google.realtime.RealtimeModel(voice=GEMINI_VOICE),
-        user_away_timeout=USER_AWAY_TIMEOUT_SEC,
-    )
 
     print(f"[{BUILD_TAG}] Starting AgentSession at {time.monotonic() - call_start:.2f}s", flush=True)
     await session.start(

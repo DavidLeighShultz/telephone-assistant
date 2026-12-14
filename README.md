@@ -1,2 +1,1 @@
-this project is an automated telephone
-SI assistant 
+this project is an automated telephone AI assistant 

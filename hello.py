@@ -22,7 +22,7 @@ from livekit.plugins import google
 load_dotenv()
 logger = logging.getLogger("voice-assistant-agent")
 
-BUILD_TAG = "delay-20-dtmf1-pause-7-v9"
+BUILD_TAG = "timing-debug-v10"
 TOOL_SERVER_URL = os.getenv("TOOL_SERVER_URL", "").rstrip("/")
 TOOL_API_KEY = os.getenv("TOOL_API_KEY", "").strip()
 DTMF_DIGIT = "1"
@@ -217,6 +217,7 @@ async def entrypoint(ctx: JobContext) -> None:
 
     ctx.add_shutdown_callback(record_call_duration)
 
+    print(f"[{BUILD_TAG}] Entrypoint started at {time.monotonic() - call_start:.2f}s", flush=True)
     await ctx.connect()
     print(f"[{BUILD_TAG}] Room connected at {time.monotonic() - call_start:.2f}s", flush=True)
 

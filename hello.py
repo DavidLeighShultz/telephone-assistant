@@ -22,7 +22,7 @@ from livekit.plugins import google
 load_dotenv()
 logger = logging.getLogger("voice-assistant-agent")
 
-BUILD_TAG = "timing-debug-v10"
+BUILD_TAG = "timing-fix-v11"
 TOOL_SERVER_URL = os.getenv("TOOL_SERVER_URL", "").rstrip("/")
 TOOL_API_KEY = os.getenv("TOOL_API_KEY", "").strip()
 DTMF_DIGIT = "1"
@@ -226,6 +226,14 @@ async def entrypoint(ctx: JobContext) -> None:
         user_away_timeout=USER_AWAY_TIMEOUT_SEC,
     )
 
+    print(f"[{BUILD_TAG}] Starting AgentSession immediately (audio input muted) at {time.monotonic() - call_start:.2f}s", flush=True)
+    await session.start(
+        room=ctx.room,
+        agent=PhoneAssistantAgent(),
+        room_input_options=RoomInputOptions(close_on_disconnect=False),
+    )
+    session.input.set_audio_enabled(False)
+
     print(f"[{BUILD_TAG}] Sleeping {DTMF_DELAY_SEC:.1f}s before DTMF at {time.monotonic() - call_start:.2f}s", flush=True)
     await asyncio.sleep(DTMF_DELAY_SEC)
 
@@ -234,14 +242,8 @@ async def entrypoint(ctx: JobContext) -> None:
     print(f"[{BUILD_TAG}] Sleeping {POST_DTMF_PAUSE_SEC:.1f}s after DTMF at {time.monotonic() - call_start:.2f}s", flush=True)
     await asyncio.sleep(POST_DTMF_PAUSE_SEC)
 
-    print(f"[{BUILD_TAG}] Starting AgentSession at {time.monotonic() - call_start:.2f}s", flush=True)
-    await session.start(
-        room=ctx.room,
-        agent=PhoneAssistantAgent(),
-        room_input_options=RoomInputOptions(close_on_disconnect=False),
-    )
-
-    print(f"[{BUILD_TAG}] Speaking Hello at {time.monotonic() - call_start:.2f}s", flush=True)
+    session.input.set_audio_enabled(True)
+    print(f"[{BUILD_TAG}] Re-enabled audio input and speaking Hello at {time.monotonic() - call_start:.2f}s", flush=True)
     await session.generate_reply(
         instructions='Say only "Hello." and nothing else.'
     )

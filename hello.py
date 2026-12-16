@@ -175,7 +175,7 @@ class PhoneAssistantAgent(Agent):
         return str(data.get("result", ""))
 
 
-server = AgentServer()
+server = AgentServer(num_idle_processes=0, initialize_process_timeout=60.0)
 
 
 async def _send_dtmf_once(room: rtc.Room, digit: str, call_start: float) -> None:

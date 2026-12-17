@@ -17,12 +17,12 @@ from livekit.agents import (
     cli,
     function_tool,
 )
-from livekit.plugins import google, noise_cancellation
+from livekit.plugins import google
 
 load_dotenv()
 logger = logging.getLogger("voice-assistant-agent")
 
-BUILD_TAG = "timing-fix-v14-bvc-en"
+BUILD_TAG = "timing-fix-v15-en-nobvc"
 TOOL_SERVER_URL = os.getenv("TOOL_SERVER_URL", "").rstrip("/")
 TOOL_API_KEY = os.getenv("TOOL_API_KEY", "").strip()
 DTMF_DIGIT = "1"
@@ -235,10 +235,7 @@ async def entrypoint(ctx: JobContext) -> None:
     await session.start(
         room=ctx.room,
         agent=PhoneAssistantAgent(),
-        room_input_options=RoomInputOptions(
-            close_on_disconnect=False,
-            noise_cancellation=noise_cancellation.BVCTelephony(),
-        ),
+        room_input_options=RoomInputOptions(close_on_disconnect=False),
     )
     session.input.set_audio_enabled(False)
 

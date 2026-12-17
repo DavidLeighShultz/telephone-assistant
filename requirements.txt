@@ -1,9 +1,9 @@
 livekit-agents>=1.2.0
 livekit-plugins-google>=1.2.0
+livekit-plugins-noise-cancellation
 python-dotenv
 httpx
 fastapi
 uvicorn
 google-api-python-client
 google-auth
-

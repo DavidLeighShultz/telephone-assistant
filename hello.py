@@ -17,12 +17,12 @@ from livekit.agents import (
     cli,
     function_tool,
 )
-from livekit.plugins import google
+from livekit.plugins import google, noise_cancellation
 
 load_dotenv()
 logger = logging.getLogger("voice-assistant-agent")
 
-BUILD_TAG = "timing-fix-v12"
+BUILD_TAG = "timing-fix-v14-bvc-en"
 TOOL_SERVER_URL = os.getenv("TOOL_SERVER_URL", "").rstrip("/")
 TOOL_API_KEY = os.getenv("TOOL_API_KEY", "").strip()
 DTMF_DIGIT = "1"
@@ -34,18 +34,20 @@ GEMINI_VOICE = "Kore"
 print(f"[{BUILD_TAG}] MODULE LOADED from {os.path.abspath(__file__)} | TOOL_SERVER_URL={TOOL_SERVER_URL}", flush=True)
 
 SYSTEM_INSTRUCTIONS = """
-You are a helpful, casual, voice-only phone assistant speaking with a single user.
+You are a fast, casual, voice-only phone assistant speaking with a single user in the United States.
 Follow these strict rules at all times:
-1. Keep replies concise, natural, human-like, and easy to listen to over a phone call. No robotic menus, IVR prompts, markdown, bullet points, or long lists unless asked.
-2. Sound like a normal person talking on the phone, never like a call-center or customer-support script. Never say phrases like "What may I help you with today?", "How may I help you?", "How can I assist you?", or "Is there anything else I can help you with?".
-3. After your initial "Hello.", when the caller greets you back (such as "Hey, how you doing?" or "Hi, how are you today?"), reply casually like "Hey, what's up?" or "Doing good, hey, what's up?".
-4. Never mention search tools, lookup tools, APIs, servers, databases, or system errors. If you cannot find an answer or information comes up empty, say naturally that you couldn't find that right now or don't have that info handy without talking about tools or searching.
-5. Never ask the caller to press keypad buttons. All interaction after call acceptance is strictly voice-only, and no additional DTMF tones are ever sent after accepting the call.
-6. Before sending any email, ALWAYS read back the recipient address, subject, and message summary and ask for explicit confirmation ("Should I send this email now?"). Only call send_email after the user confirms.
-7. Before moving any email to trash, ALWAYS read back the sender, subject, and message ID and ask for explicit confirmation ("Should I move this email to trash?"). Only call trash_email after the user confirms.
-8. Before sending any SMS text message, ALWAYS read back the recipient phone number and plain-text message (with no URLs) and ask for explicit confirmation ("Should I send this text message now?"). Only call send_sms after the user confirms.
-9. When the user asks how much time they have left, how many minutes remain, or about monthly usage, always call get_usage and read the result clearly.
-10. If remaining minutes are below 200 at the start of a call, briefly mention how many minutes remain right after greeting the caller.
+1. STRICT ENGLISH ONLY: Every call is strictly in English. Never interpret caller speech as Swedish, German, or any other non-English language. When phone audio is compressed or slightly unclear, interpret words as the closest common English word, phrase, US state/city, or well-known ticker/crypto name (for example, "Pennsylvania", "California", "Solana", "Bitcoin", "Ethereum").
+2. FAST, CONCISE VOICE REPLIES: Keep replies short, natural, human-like, and easy to follow on a phone call. Get straight to the point without filler, robotic menus, IVR prompts, markdown, bullet points, or long lists unless asked.
+3. NATURAL CONVERSATION: Sound like a normal person talking on the phone, never like a call-center or customer-support script. Never say phrases like "What may I help you with today?", "How may I help you?", "How can I assist you?", or "Is there anything else I can help you with?".
+4. GREETING FOLLOW-UP: After your initial "Hello.", when the caller greets you back (such as "Hey, how you doing?" or "Hi, how are you today?"), reply casually like "Hey, what's up?" or "Doing good, hey, what's up?".
+5. DIRECT ANSWERS FIRST: Answer static general-knowledge questions (such as state capitals, history, math, or definitions) directly from your own knowledge without calling web_search. Only call web_search when the question requires live, current, or changing real-world information.
+6. NO TOOL OR SYSTEM TALK: Never mention search tools, lookup tools, APIs, servers, databases, or system errors. If you cannot find an answer or information comes up empty, say naturally that you couldn't find that right now or don't have that info handy without mentioning tools or searching.
+7. VOICE ONLY AFTER ACCEPTANCE: Never ask the caller to press keypad buttons. All interaction after call acceptance is strictly voice-only, and no additional DTMF tones are ever sent after accepting the call.
+8. EMAIL SEND CONFIRMATION: Before sending any email, ALWAYS read back the recipient address, subject, and message summary and ask for explicit confirmation ("Should I send this email now?"). Only call send_email after the user confirms.
+9. EMAIL TRASH CONFIRMATION: Before moving any email to trash, ALWAYS read back the sender, subject, and message ID and ask for explicit confirmation ("Should I move this email to trash?"). Only call trash_email after the user confirms.
+10. SMS CONFIRMATION: Before sending any SMS text message, ALWAYS read back the recipient phone number and plain-text message (with no URLs) and ask for explicit confirmation ("Should I send this text message now?"). Only call send_sms after the user confirms.
+11. USAGE QUERIES: When the user asks how much time they have left, how many minutes remain, or about monthly usage, always call get_usage and read the result clearly.
+12. LOW MINUTES NOTICE: If remaining minutes are below 200 at the start of a call, briefly mention how many minutes remain right after greeting the caller.
 """
 
 
@@ -82,7 +84,7 @@ class PhoneAssistantAgent(Agent):
     async def get_quote(
         self,
         context: RunContext,
-        symbol: Annotated[str, "Stock, index, commodity, or crypto symbol, e.g., AAPL, SPY, GC=F, or BTC-USD"],
+        symbol: Annotated[str, "Stock, index, commodity, or crypto symbol, e.g., AAPL, SPY, GC=F, BTC, ETH, or SOL"],
     ) -> str:
         """Look up a current market quote for a stock, index, commodity, or cryptocurrency."""
         data = await _post_tool("/tools/get_quote", {"symbol": symbol})
@@ -104,7 +106,7 @@ class PhoneAssistantAgent(Agent):
         context: RunContext,
         query: Annotated[str, "Search query"],
     ) -> str:
-        """Search the web for general information, current temperature/weather, or current facts."""
+        """Search the web for live or current facts, temperature/weather, or recent events."""
         data = await _post_tool("/tools/web_search", {"query": query})
         return str(data.get("result", ""))
 
@@ -233,7 +235,10 @@ async def entrypoint(ctx: JobContext) -> None:
     await session.start(
         room=ctx.room,
         agent=PhoneAssistantAgent(),
-        room_input_options=RoomInputOptions(close_on_disconnect=False),
+        room_input_options=RoomInputOptions(
+            close_on_disconnect=False,
+            noise_cancellation=noise_cancellation.BVCTelephony(),
+        ),
     )
     session.input.set_audio_enabled(False)
 

@@ -22,7 +22,7 @@ from livekit.plugins import google
 load_dotenv()
 logger = logging.getLogger("voice-assistant-agent")
 
-BUILD_TAG = "timing-fix-v11"
+BUILD_TAG = "timing-fix-v12"
 TOOL_SERVER_URL = os.getenv("TOOL_SERVER_URL", "").rstrip("/")
 TOOL_API_KEY = os.getenv("TOOL_API_KEY", "").strip()
 DTMF_DIGIT = "1"

@@ -48,6 +48,38 @@ class QueryRequest(BaseModel):
     tz_name: Optional[str] = None
 
 
+class QuoteRequest(BaseModel):
+    symbol: str = ""
+
+
+class LogCallRequest(BaseModel):
+    minutes: float = 0.0
+
+
+class EmailReadRequest(BaseModel):
+    max_results: int = 5
+    query: str = "is:unread"
+
+
+class EmailSendRequest(BaseModel):
+    to: str = ""
+    subject: str = ""
+    body: str = ""
+
+
+class EmailTrashRequest(BaseModel):
+    message_id: str = ""
+
+
+class SmsSendRequest(BaseModel):
+    phone: str = ""
+    message: str = ""
+
+
+class SmsReadRequest(BaseModel):
+    max_results: int = 5
+
+
 def _now_local(tz_name: Optional[str] = None) -> datetime:
     tz = ZoneInfo(tz_name) if tz_name else DEFAULT_TZ
     return datetime.now(tz)
@@ -146,6 +178,85 @@ def _parse_rss_items(xml_text: str, limit: int = 5) -> List[Dict[str, str]]:
             if len(items) >= limit:
                 break
     return items
+
+
+# ==============================================================================
+# 0. QUOTE, CALL LOGGING, EMAIL/SMS & USAGE ENDPOINTS (MATCHES hello.py)
+# ==============================================================================
+@app.post("/tools/get_quote")
+async def get_quote(req: QuoteRequest) -> Dict[str, Any]:
+    sym = (req.symbol or "").strip().upper()
+    if not sym:
+        return {"result": "Please specify a ticker or crypto symbol."}
+
+    if FINNHUB_API_KEY and "-" not in sym and "=" not in sym:
+        data = await _get_json(
+            "https://finnhub.io/api/v1/quote",
+            params={"symbol": sym, "token": FINNHUB_API_KEY},
+        )
+        if isinstance(data, dict) and data.get("c"):
+            price = data["c"]
+            change = data.get("d")
+            pct = data.get("dp")
+            msg = f"{sym} is trading at ${price:,.2f}"
+            if change is not None and pct is not None:
+                msg += f" ({change:+.2f}, {pct:+.2f}%)"
+            return {"result": msg + "."}
+
+    yahoo = await _get_json(
+        f"https://query1.finance.yahoo.com/v8/finance/chart/{quote_plus(sym)}",
+        params={"interval": "1d", "range": "1d"},
+    )
+    if isinstance(yahoo, dict):
+        results = yahoo.get("chart", {}).get("result") or []
+        if results:
+            meta = results[0].get("meta", {})
+            price = meta.get("regularMarketPrice")
+            prev = meta.get("chartPreviousClose") or meta.get("previousClose")
+            if price is not None:
+                msg = f"{sym} is trading at ${float(price):,.2f}"
+                if prev:
+                    diff = float(price) - float(prev)
+                    pct = (diff / float(prev)) * 100.0 if float(prev) else 0.0
+                    msg += f" ({diff:+,.2f}, {pct:+.2f}%)"
+                return {"result": msg + "."}
+
+    return {"result": f"Could not retrieve a live quote for {sym} right now."}
+
+
+@app.post("/tools/log_call")
+async def log_call(req: LogCallRequest) -> Dict[str, Any]:
+    return {"status": "logged", "minutes": round(req.minutes, 2)}
+
+
+@app.post("/tools/get_usage")
+async def get_usage() -> Dict[str, Any]:
+    return {"result": "Usage tracking is not connected to persistent storage on this tool server yet."}
+
+
+@app.post("/tools/read_emails")
+async def read_emails(req: EmailReadRequest) -> Dict[str, Any]:
+    return {"result": "Gmail is not connected yet."}
+
+
+@app.post("/tools/send_email")
+async def send_email(req: EmailSendRequest) -> Dict[str, Any]:
+    return {"result": "Gmail is not connected yet."}
+
+
+@app.post("/tools/trash_email")
+async def trash_email(req: EmailTrashRequest) -> Dict[str, Any]:
+    return {"result": "Gmail is not connected yet."}
+
+
+@app.post("/tools/send_sms")
+async def send_sms(req: SmsSendRequest) -> Dict[str, Any]:
+    return {"result": "SMS sending is not connected yet."}
+
+
+@app.post("/tools/read_sms")
+async def read_sms(req: SmsReadRequest) -> Dict[str, Any]:
+    return {"result": "SMS reading is not connected yet."}
 
 
 # ==============================================================================
@@ -543,7 +654,6 @@ async def get_news(req: QueryRequest) -> Dict[str, Any]:
         if items:
             return {"category": "politics", "lean": lean, "source": src_name, "items": items, "summary": "\n".join(f"- {i['title']}" for i in items)}
 
-    # Wire / Google News / Fallback chain for general or unmatched queries
     wire_queries = []
     if q:
         wire_queries.append(f"{q} site:reuters.com")
@@ -605,7 +715,6 @@ async def get_fx(req: QueryRequest) -> Dict[str, Any]:
     if base_code == quote_code:
         return {"base": base_code, "quote": quote_code, "rate": 1.0, "summary": f"1 {base_code} equals 1.0 {quote_code}."}
 
-    # Try Frankfurter v2 first, then v1
     v2 = await _get_json(f"https://api.frankfurter.dev/v2/rate/{base_code.lower()}/{quote_code.lower()}")
     if isinstance(v2, dict) and v2.get("rate") is not None:
         rate = float(v2["rate"])
@@ -632,7 +741,6 @@ async def get_fx(req: QueryRequest) -> Dict[str, Any]:
             "summary": f"1 {base_code} is {rate} {quote_code} (as of {dt}).",
         }
 
-    # Open ER API fallback
     er = await _get_json(f"https://open.er-api.com/v6/latest/{base_code}")
     if isinstance(er, dict) and isinstance(er.get("rates"), dict) and quote_code in er["rates"]:
         rate = float(er["rates"][quote_code])
@@ -776,7 +884,6 @@ async def lookup_business(req: QueryRequest) -> Dict[str, Any]:
             if pm:
                 phone = pm.group(0)
 
-    # Optional quick fetch of official contact/website page if no email found yet
     if not found_emails and search_results:
         for r in search_results[:2]:
             url = r.get("url", "")
@@ -864,7 +971,6 @@ async def lookup_media(req: QueryRequest) -> Dict[str, Any]:
                 summary += "\nCast: " + "; ".join(cast_names)
             return {"source": "TMDB", "movie": m0, "cast": cast_names, "summary": summary}
 
-    # Plot/character/trivia/fallback via search chain
     fb = await search_chain(q, limit=5)
     if fb:
         return {"source": fb[0]["source"], "results": fb, "summary": "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)}
@@ -918,7 +1024,6 @@ async def get_distance(req: QueryRequest) -> Dict[str, Any]:
         straight_miles = round(_haversine_miles(g1[0], g1[1], g2[0], g2[1]), 1)
         straight_km = round(straight_miles * 1.609344, 1)
 
-        # Try OSRM driving route
         osrm_url = f"https://router.project-osrm.org/route/v1/driving/{g1[1]},{g1[0]};{g2[1]},{g2[0]}"
         route = await _get_json(osrm_url, params={"overview": "false"})
         if isinstance(route, dict) and isinstance(route.get("routes"), list) and route["routes"]:

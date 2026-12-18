@@ -165,30 +165,34 @@ async def _send_dtmf_once(ctx: JobContext) -> None:
     lk_secret = os.getenv("LIVEKIT_API_SECRET", "")
     if not (lk_url and lk_key and lk_secret and room.name):
         return
-    try:
-        sip_identity = None
-        for participant in room.remote_participants.values():
-            if participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_SIP:
-                sip_identity = participant.identity
-                break
-        if not sip_identity:
-            return
-        async with api.LiveKitAPI(lk_url, lk_key, lk_secret) as lkapi:
-            sip_service = getattr(lkapi, "sip", None)
-            send_dtmf = getattr(sip_service, "send_dtmf", None) if sip_service else None
-            if not callable(send_dtmf):
-                logger.info("Skipping programmatic DTMF: SipService has no send_dtmf in this SDK.")
-                return
-            await send_dtmf(
+
+    sip_identity = None
+    for participant in room.remote_participants.values():
+        if participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_SIP:
+            sip_identity = participant.identity
+            break
+    if not sip_identity:
+        return
+
+    async with api.LiveKitAPI(lk_url, lk_key, lk_secret) as lkapi:
+        sip_service = lkapi.sip
+        if hasattr(sip_service, "send_dtmf"):
+            await sip_service.send_dtmf(
                 api.SendDTMFRequest(
                     room_name=room.name,
                     participant_identity=sip_identity,
                     digits=DTMF_DIGIT,
                 )
             )
-        logger.info("Sent DTMF digit '%s' once to accept call.", DTMF_DIGIT)
-    except Exception as exc:
-        logger.warning("DTMF send failed: %s", exc)
+            logger.info("Sent DTMF digit '%s' once via sip.send_dtmf.", DTMF_DIGIT)
+            return
+
+        if hasattr(room, "local_participant") and hasattr(room.local_participant, "publish_dtmf"):
+            await room.local_participant.publish_dtmf(code=1, digit=DTMF_DIGIT)
+            logger.info("Sent DTMF digit '%s' once via local_participant.publish_dtmf.", DTMF_DIGIT)
+            return
+
+        raise RuntimeError("No DTMF send method available on LiveKitAPI.sip or local_participant")
 
 
 @server.rtc_session(agent_name="voice-assistant")

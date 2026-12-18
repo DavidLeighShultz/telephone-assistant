@@ -1,7 +1,9 @@
+import argparse
 import asyncio
 import json
 import logging
 import os
+import signal
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
@@ -28,6 +30,9 @@ class KoreConfig:
     openweather_key: str = os.getenv("OPENWEATHER_API_KEY", "")
     api_sports_key: str = os.getenv("API_SPORTS_KEY", "")
     omdb_key: str = os.getenv("OMDB_API_KEY", "")
+    livekit_url: str = os.getenv("LIVEKIT_URL", "")
+    google_api_key: str = os.getenv("GOOGLE_API_KEY", "")
+    tool_server_url: str = os.getenv("TOOL_SERVER_URL", "")
     marketcheck_key: Optional[str] = None
     tmdb_key: Optional[str] = None
 
@@ -44,7 +49,9 @@ def _http_get_json(url: str, headers: Optional[dict[str, str]] = None, timeout: 
         return json.loads(resp.read().decode("utf-8"))
 
 
-def _http_post_json(url: str, payload: dict[str, Any], headers: Optional[dict[str, str]] = None, timeout: int = 15) -> dict[str, Any]:
+def _http_post_json(
+    url: str, payload: dict[str, Any], headers: Optional[dict[str, str]] = None, timeout: int = 15
+) -> dict[str, Any]:
     req_headers = {
         "User-Agent": CONFIG.nominatim_user_agent,
         "Content-Type": "application/json",
@@ -201,7 +208,11 @@ def get_sports_fixtures(league_id: int, season: int) -> dict[str, Any]:
 
 async def run_call_sequence(send_dtmf_fn, speak_fn) -> None:
     """Execute call timing: 20s pause after connect -> DTMF 1 -> 7s delay -> Kore greeting."""
-    logger.info("Call connected. Pausing %s seconds before sending DTMF %s.", CONFIG.dtmf_pause_sec, CONFIG.dtmf_digit)
+    logger.info(
+        "Call connected. Pausing %s seconds before sending DTMF %s.",
+        CONFIG.dtmf_pause_sec,
+        CONFIG.dtmf_digit,
+    )
     await asyncio.sleep(CONFIG.dtmf_pause_sec)
 
     logger.info("Sending DTMF digit %s.", CONFIG.dtmf_digit)
@@ -214,5 +225,48 @@ async def run_call_sequence(send_dtmf_fn, speak_fn) -> None:
     await speak_fn(f"Hello, this is {CONFIG.voice_name}. How can I help you today?")
 
 
-if __name__ == "__main__":
+async def _run_service_loop() -> None:
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except NotImplementedError:
+            pass
+
+    loaded_keys = {
+        "finnhub": bool(CONFIG.finnhub_key),
+        "tavily": bool(CONFIG.tavily_key),
+        "exa": bool(CONFIG.exa_key),
+        "serper": bool(CONFIG.serper_key),
+        "firecrawl": bool(CONFIG.firecrawl_key),
+        "serpapi": bool(CONFIG.serpapi_key),
+        "openweather": bool(CONFIG.openweather_key),
+        "api_sports": bool(CONFIG.api_sports_key),
+        "omdb": bool(CONFIG.omdb_key),
+        "livekit": bool(CONFIG.livekit_url),
+        "google": bool(CONFIG.google_api_key),
+        "tool_server": bool(CONFIG.tool_server_url),
+    }
+    logger.info(
+        "Kore standby service running (voice=%s, model=%s, keys=%s)",
+        CONFIG.voice_name,
+        CONFIG.model_name,
+        loaded_keys,
+    )
+    await stop_event.wait()
+    logger.info("Kore standby service shutting down cleanly.")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Kore voice assistant entrypoint")
+    parser.add_argument("command", nargs="?", default="status", choices=["status", "start"])
+    args = parser.parse_args()
+
     print(f"Kore initialized with voice={CONFIG.voice_name}, model={CONFIG.model_name}")
+    if args.command == "start":
+        asyncio.run(_run_service_loop())
+
+
+if __name__ == "__main__":
+    main()

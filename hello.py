@@ -27,9 +27,9 @@ logger.setLevel(logging.INFO)
 TOOL_SERVER_URL = os.getenv("TOOL_SERVER_URL", "").rstrip("/")
 TOOL_API_KEY = os.getenv("TOOL_API_KEY", "").strip()
 
-DTMF_DELAY_SEC = 20.0
-DTMF_DIGIT = "1"
-POST_DTMF_PAUSE_SEC = 7.0
+DTMF_DELAY_SEC = float(os.getenv("DTMF_DELAY_SEC", "20.0"))
+DTMF_DIGIT = (os.getenv("DTMF_DIGIT", "1").strip()[:1] or "1")
+POST_DTMF_PAUSE_SEC = float(os.getenv("POST_DTMF_PAUSE_SEC", "7.0"))
 LA_TZ = ZoneInfo("America/Los_Angeles")
 
 
@@ -59,7 +59,7 @@ async def _post_tool(path: str, payload: dict) -> str:
     if TOOL_API_KEY:
         headers["x-api-key"] = TOOL_API_KEY
     try:
-        async with httpx.AsyncClient(timeout=8.0) as client:
+        async with httpx.AsyncClient(timeout=10.0) as client:
             resp = await client.post(url, json=payload, headers=headers)
             resp.raise_for_status()
             data = resp.json()
@@ -126,7 +126,10 @@ class KorePhoneAgent(Agent):
     @function_tool
     async def get_distance(self, context: RunContext, origin: str, destination: str) -> str:
         """Get driving distance and travel time between two places."""
-        return await _post_tool("/tools/get_distance", {"query": f"{origin} to {destination}", "origin": origin, "destination": destination})
+        return await _post_tool(
+            "/tools/get_distance",
+            {"query": f"{origin} to {destination}", "origin": origin, "destination": destination},
+        )
 
     @function_tool
     async def lookup_medication(self, context: RunContext, query: str) -> str:
@@ -136,7 +139,10 @@ class KorePhoneAgent(Agent):
     @function_tool
     async def convert_units(self, context: RunContext, value: float, from_unit: str, to_unit: str) -> str:
         """Convert units such as miles to km or F to C."""
-        return await _post_tool("/tools/convert_units", {"query": "", "value": value, "from_unit": from_unit, "to_unit": to_unit})
+        return await _post_tool(
+            "/tools/convert_units",
+            {"query": "", "value": value, "from_unit": from_unit, "to_unit": to_unit},
+        )
 
     @function_tool
     async def get_usage(self, context: RunContext) -> str:
@@ -157,22 +163,42 @@ class KorePhoneAgent(Agent):
 server = AgentServer()
 
 
-async def _send_dtmf_once(ctx: JobContext) -> None:
-    await asyncio.sleep(DTMF_DELAY_SEC)
-    room = ctx.room
-    lk_url = os.getenv("LIVEKIT_URL", "")
-    lk_key = os.getenv("LIVEKIT_API_KEY", "")
-    lk_secret = os.getenv("LIVEKIT_API_SECRET", "")
-    if not (lk_url and lk_key and lk_secret and room.name):
-        return
-
-    sip_identity = None
+async def _wait_for_sip_participant(room: rtc.Room, timeout_sec: float = 15.0) -> str | None:
     for participant in room.remote_participants.values():
         if participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_SIP:
-            sip_identity = participant.identity
-            break
+            return participant.identity
+
+    loop = asyncio.get_running_loop()
+    found: asyncio.Future[str] = loop.create_future()
+
+    def _on_participant_connected(participant: rtc.RemoteParticipant) -> None:
+        if participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_SIP and not found.done():
+            found.set_result(participant.identity)
+
+    room.on("participant_connected", _on_participant_connected)
+    try:
+        return await asyncio.wait_for(found, timeout=timeout_sec)
+    except asyncio.TimeoutError:
+        return None
+    finally:
+        room.off("participant_connected", _on_participant_connected)
+
+
+async def _send_dtmf_once(ctx: JobContext) -> bool:
+    room = ctx.room
+    lk_url = os.getenv("LIVEKIT_URL", "").strip()
+    lk_key = os.getenv("LIVEKIT_API_KEY", "").strip()
+    lk_secret = os.getenv("LIVEKIT_API_SECRET", "").strip()
+    if not (lk_url and lk_key and lk_secret and room.name):
+        logger.warning("Missing LiveKit credentials or room name; skipping DTMF.")
+        return False
+
+    sip_identity = await _wait_for_sip_participant(room, timeout_sec=15.0)
     if not sip_identity:
-        return
+        logger.info("No SIP participant joined within 15s; skipping DTMF.")
+        return False
+
+    await asyncio.sleep(max(0.0, DTMF_DELAY_SEC))
 
     async with api.LiveKitAPI(lk_url, lk_key, lk_secret) as lkapi:
         sip_service = lkapi.sip
@@ -185,14 +211,14 @@ async def _send_dtmf_once(ctx: JobContext) -> None:
                 )
             )
             logger.info("Sent DTMF digit '%s' once via sip.send_dtmf.", DTMF_DIGIT)
-            return
+            return True
 
-        if hasattr(room, "local_participant") and hasattr(room.local_participant, "publish_dtmf"):
-            await room.local_participant.publish_dtmf(code=1, digit=DTMF_DIGIT)
-            logger.info("Sent DTMF digit '%s' once via local_participant.publish_dtmf.", DTMF_DIGIT)
-            return
+    if hasattr(room, "local_participant") and hasattr(room.local_participant, "publish_dtmf"):
+        await room.local_participant.publish_dtmf(code=1, digit=DTMF_DIGIT)
+        logger.info("Sent DTMF digit '%s' once via local_participant.publish_dtmf.", DTMF_DIGIT)
+        return True
 
-        raise RuntimeError("No DTMF send method available on LiveKitAPI.sip or local_participant")
+    raise RuntimeError("No DTMF send method available on LiveKitAPI.sip or local_participant")
 
 
 @server.rtc_session(agent_name="voice-assistant")
@@ -205,15 +231,22 @@ async def entrypoint(ctx: JobContext) -> None:
         llm=google.realtime.RealtimeModel(voice="Kore"),
     )
 
+    logged = False
+
     async def _log_usage() -> None:
-        elapsed_min = (time.monotonic() - start_ts) / 60.0
-        await _post_tool("/tools/log_call", {"minutes": elapsed_min})
+        nonlocal logged
+        if logged:
+            return
+        logged = True
+        elapsed_min = max(0.0, (time.monotonic() - start_ts) / 60.0)
+        await _post_tool("/tools/log_call", {"minutes": round(elapsed_min, 4)})
 
     ctx.add_shutdown_callback(_log_usage)
 
     await session.start(agent=KorePhoneAgent(), room=ctx.room)
-    await dtmf_task
-    await asyncio.sleep(POST_DTMF_PAUSE_SEC)
+    dtmf_sent = await dtmf_task
+    if dtmf_sent:
+        await asyncio.sleep(max(0.0, POST_DTMF_PAUSE_SEC))
     await session.generate_reply(
         instructions="Greet the caller casually in one short sentence. Never say 'How may I help you today?' or 'How may I assist you today?'."
     )

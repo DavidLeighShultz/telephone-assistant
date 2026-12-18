@@ -2,11 +2,12 @@ import asyncio
 import logging
 import os
 import time
-from typing import Annotated
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import httpx
 from dotenv import load_dotenv
-from livekit import rtc
+from livekit import api, rtc
 from livekit.agents import (
     Agent,
     AgentServer,
@@ -19,213 +20,195 @@ from livekit.agents import (
 from livekit.plugins import google
 
 load_dotenv()
+
 logger = logging.getLogger("voice-assistant-agent")
+logger.setLevel(logging.INFO)
 
 TOOL_SERVER_URL = os.getenv("TOOL_SERVER_URL", "").rstrip("/")
 TOOL_API_KEY = os.getenv("TOOL_API_KEY", "").strip()
-DTMF_DIGIT = os.getenv("DTMF_DIGIT", "1").strip()
-DTMF_DELAY_SEC = float(os.getenv("DTMF_DELAY_SEC", "20.0"))
-POST_DTMF_PAUSE_SEC = float(os.getenv("POST_DTMF_PAUSE_SEC", "7.0"))
-GEMINI_VOICE = "Kore"
 
-SYSTEM_INSTRUCTIONS = """
-You are a helpful, voice-only phone assistant speaking with a single user.
-Follow these strict rules at all times:
-1. Keep replies concise, natural, human-like, and easy to listen to over a phone call. No robotic menus, IVR prompts, markdown, bullet points, or long lists unless asked.
-2. Never ask the caller to press keypad buttons. All interaction after call acceptance is strictly voice-only, and no additional DTMF tones are ever sent after accepting the call.
-3. Before sending any email, ALWAYS read back the recipient address, subject, and message summary and ask for explicit confirmation ("Should I send this email now?"). Only call send_email after the user confirms.
-4. Before moving any email to trash, ALWAYS read back the sender, subject, and message ID and ask for explicit confirmation ("Should I move this email to trash?"). Only call trash_email after the user confirms.
-5. Before sending any SMS text message, ALWAYS read back the recipient phone number and plain-text message (with no URLs) and ask for explicit confirmation ("Should I send this text message now?"). Only call send_sms after the user confirms.
-6. When the user asks how much time they have left, how many minutes remain, or about monthly usage, always call get_usage and read the result clearly.
-7. If remaining minutes are below 200 at the start of a call, briefly mention how many minutes remain right after greeting the caller.
+DTMF_DELAY_SEC = 20.0
+DTMF_DIGIT = "1"
+POST_DTMF_PAUSE_SEC = 7.0
+LA_TZ = ZoneInfo("America/Los_Angeles")
+
+
+def _build_system_instructions() -> str:
+    now_la = datetime.now(LA_TZ).strftime("%A, %B %d, %Y at %I:%M %p %Z")
+    return f"""You are Kore, a laid-back, natural phone assistant talking to someone on a call.
+Current California time: {now_la}. Always use America/Los_Angeles time unless the caller asks for another place.
+
+Style rules:
+- Talk casual and direct, like a real person on the phone.
+- Never say "How may I help you today?" or "How may I assist you today?".
+- Never say the words "web search" or mention internal tools, APIs, servers, or endpoints.
+- Keep answers short and easy to hear on a phone line.
+- For live prices like Bitcoin or stocks, always call get_quote first.
+- For current time or dates, use get_time or the California time above.
+- For recent headlines, call get_news. For general lookups, call web_lookup.
+- For call usage totals, call get_usage.
+- For email or texts, say they aren't hooked up yet.
 """
 
 
-def _headers() -> dict[str, str]:
+async def _post_tool(path: str, payload: dict) -> str:
+    if not TOOL_SERVER_URL:
+        return "Live lookup isn't set up right now."
+    url = f"{TOOL_SERVER_URL}{path}"
     headers = {"Content-Type": "application/json"}
     if TOOL_API_KEY:
         headers["x-api-key"] = TOOL_API_KEY
-    return headers
-
-
-async def _post_tool(endpoint: str, payload: dict, timeout: float = 10.0) -> dict:
-    if not TOOL_SERVER_URL:
-        return {"result": "Tool server URL is not configured."}
-    url = f"{TOOL_SERVER_URL}{endpoint}"
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.post(url, json=payload, headers=_headers())
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.post(url, json=payload, headers=headers)
             resp.raise_for_status()
-            return resp.json()
+            data = resp.json()
+            if isinstance(data, dict):
+                return str(data.get("result") or data.get("summary") or data)
+            return str(data)
     except Exception as exc:
-        logger.warning("Tool call to %s failed: %s", endpoint, exc)
-        return {"result": "Sorry, that tool is temporarily unavailable."}
+        logger.warning("Tool call to %s failed: %s", path, exc)
+        return "Couldn't pull that info right now."
 
 
-class PhoneAssistantAgent(Agent):
+class KorePhoneAgent(Agent):
     def __init__(self) -> None:
-        super().__init__(instructions=SYSTEM_INSTRUCTIONS)
+        super().__init__(instructions=_build_system_instructions())
 
     @function_tool
-    async def get_quote(
-        self,
-        context: RunContext,
-        symbol: Annotated[str, "Stock, index, commodity, or crypto symbol, e.g., AAPL, SPY, GC=F, or BTC-USD"],
-    ) -> str:
-        """Look up a current market quote for a stock, index, commodity, or cryptocurrency."""
-        data = await _post_tool("/tools/get_quote", {"symbol": symbol})
-        return str(data.get("result", ""))
+    async def get_quote(self, context: RunContext, symbol: str) -> str:
+        """Look up a live stock or crypto price such as BTC-USD or AAPL."""
+        normalized = symbol.strip().upper()
+        if normalized in ("BTC", "BITCOIN", "BTCUSD", "BTC/USD"):
+            normalized = "BTC-USD"
+        return await _post_tool("/tools/get_quote", {"symbol": normalized})
 
     @function_tool
-    async def get_news(
-        self,
-        context: RunContext,
-        topic: Annotated[str, "Market or news topic or 'top headlines'"] = "top headlines",
-    ) -> str:
-        """Get recent market or general news headlines."""
-        data = await _post_tool("/tools/get_news", {"topic": topic})
-        return str(data.get("result", ""))
+    async def get_time(self, context: RunContext, location: str = "America/Los_Angeles") -> str:
+        """Get the current local date and time in California or another location."""
+        return await _post_tool("/tools/get_time", {"location": location, "tz_name": "America/Los_Angeles"})
 
     @function_tool
-    async def web_search(
-        self,
-        context: RunContext,
-        query: Annotated[str, "Search query"],
-    ) -> str:
-        """Search the web for general information, current temperature/weather, or current facts."""
-        data = await _post_tool("/tools/web_search", {"query": query})
-        return str(data.get("result", ""))
+    async def web_lookup(self, context: RunContext, query: str) -> str:
+        """Look up current facts, answers, or general info."""
+        return await _post_tool("/tools/web_search", {"query": query})
 
     @function_tool
-    async def read_emails(
-        self,
-        context: RunContext,
-        max_results: Annotated[int, "Number of emails to read (1 to 10)"] = 5,
-        query: Annotated[str, "Gmail search query, e.g. is:unread"] = "is:unread",
-    ) -> str:
-        """Read recent emails from Gmail."""
-        data = await _post_tool(
-            "/tools/read_emails", {"max_results": max_results, "query": query}
-        )
-        return str(data.get("result", ""))
+    async def get_news(self, context: RunContext, query: str = "", category: str = "") -> str:
+        """Get recent news headlines."""
+        return await _post_tool("/tools/get_news", {"query": query, "category": category})
 
     @function_tool
-    async def send_email(
-        self,
-        context: RunContext,
-        to: Annotated[str, "Recipient email address"],
-        subject: Annotated[str, "Email subject line"],
-        body: Annotated[str, "Email message body"],
-    ) -> str:
-        """Send an email via Gmail. Only call after the user explicitly confirms."""
-        data = await _post_tool(
-            "/tools/send_email", {"to": to, "subject": subject, "body": body}
-        )
-        return str(data.get("result", ""))
+    async def get_fx(self, context: RunContext, query: str = "", base: str = "USD", quote: str = "EUR") -> str:
+        """Get a currency exchange rate."""
+        return await _post_tool("/tools/get_fx", {"query": query, "base": base, "quote": quote})
 
     @function_tool
-    async def trash_email(
-        self,
-        context: RunContext,
-        message_id: Annotated[str, "Gmail message ID returned by read_emails"],
-    ) -> str:
-        """Move a Gmail message to Trash. Only call after explicit user confirmation."""
-        data = await _post_tool("/tools/trash_email", {"message_id": message_id})
-        return str(data.get("result", ""))
+    async def get_holidays(self, context: RunContext, country_code: str = "US", year: int = 2026) -> str:
+        """Get holiday dates for a country and year."""
+        return await _post_tool("/tools/get_holidays", {"query": "", "country_code": country_code, "year": year})
 
     @function_tool
-    async def send_sms(
-        self,
-        context: RunContext,
-        phone: Annotated[str, "Recipient phone number in E.164 format, e.g. +15551234567"],
-        message: Annotated[str, "Plain-text SMS message body with no URLs"],
-    ) -> str:
-        """Send an SMS text message. Only call after the user explicitly confirms."""
-        data = await _post_tool(
-            "/tools/send_sms", {"phone": phone, "message": message}
-        )
-        return str(data.get("result", ""))
+    async def get_earthquakes(self, context: RunContext, location: str = "California", days: int = 7) -> str:
+        """Get recent earthquakes."""
+        return await _post_tool("/tools/get_earthquakes", {"query": location, "location": location, "days": days})
 
     @function_tool
-    async def read_sms(
-        self,
-        context: RunContext,
-        max_results: Annotated[int, "Number of recent SMS messages to read (1 to 10)"] = 5,
-    ) -> str:
-        """Read recent incoming SMS messages forwarded from FlyNumber."""
-        data = await _post_tool("/tools/read_sms", {"max_results": max_results})
-        return str(data.get("result", ""))
+    async def lookup_business(self, context: RunContext, query: str) -> str:
+        """Look up a business or agency phone number, address, or contact info."""
+        return await _post_tool("/tools/lookup_business", {"query": query})
+
+    @function_tool
+    async def lookup_media(self, context: RunContext, query: str) -> str:
+        """Look up music, albums, bands, or movies."""
+        return await _post_tool("/tools/lookup_media", {"query": query})
+
+    @function_tool
+    async def get_distance(self, context: RunContext, origin: str, destination: str) -> str:
+        """Get driving distance and travel time between two places."""
+        return await _post_tool("/tools/get_distance", {"query": f"{origin} to {destination}", "origin": origin, "destination": destination})
+
+    @function_tool
+    async def lookup_medication(self, context: RunContext, query: str) -> str:
+        """Look up medication uses, warnings, or side effects."""
+        return await _post_tool("/tools/lookup_medication", {"query": query})
+
+    @function_tool
+    async def convert_units(self, context: RunContext, value: float, from_unit: str, to_unit: str) -> str:
+        """Convert units such as miles to km or F to C."""
+        return await _post_tool("/tools/convert_units", {"query": "", "value": value, "from_unit": from_unit, "to_unit": to_unit})
 
     @function_tool
     async def get_usage(self, context: RunContext) -> str:
-        """Check how many monthly minutes have been used and how many remain."""
-        data = await _post_tool("/tools/get_usage", {})
-        return str(data.get("result", ""))
+        """Check total call count and minutes used."""
+        return await _post_tool("/tools/get_usage", {})
+
+    @function_tool
+    async def read_emails(self, context: RunContext, max_results: int = 5) -> str:
+        """Check email status."""
+        return await _post_tool("/tools/read_emails", {"max_results": max_results})
+
+    @function_tool
+    async def send_sms(self, context: RunContext, phone: str, message: str) -> str:
+        """Check text messaging status."""
+        return await _post_tool("/tools/send_sms", {"phone": phone, "message": message})
 
 
 server = AgentServer()
 
 
-async def _send_dtmf_once(room: rtc.Room, digit: str) -> None:
-    dtmf_code_map = {
-        "0": 0,
-        "1": 1,
-        "2": 2,
-        "3": 3,
-        "4": 4,
-        "5": 5,
-        "6": 6,
-        "7": 7,
-        "8": 8,
-        "9": 9,
-        "*": 10,
-        "#": 11,
-    }
-    clean_digit = digit.strip()[:1]
-    code = dtmf_code_map.get(clean_digit)
-    if code is None or room.local_participant is None:
-        logger.warning("Invalid DTMF digit '%s' or local participant not ready.", digit)
+async def _send_dtmf_once(ctx: JobContext) -> None:
+    await asyncio.sleep(DTMF_DELAY_SEC)
+    room = ctx.room
+    lk_url = os.getenv("LIVEKIT_URL", "")
+    lk_key = os.getenv("LIVEKIT_API_KEY", "")
+    lk_secret = os.getenv("LIVEKIT_API_SECRET", "")
+    if not (lk_url and lk_key and lk_secret and room.name):
         return
-
-    await room.local_participant.publish_dtmf(code=code, digit=clean_digit)
-    logger.info("Sent DTMF digit '%s' once to accept call.", clean_digit)
+    try:
+        sip_identity = None
+        for participant in room.remote_participants.values():
+            if participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_SIP:
+                sip_identity = participant.identity
+                break
+        if not sip_identity:
+            return
+        async with api.LiveKitAPI(lk_url, lk_key, lk_secret) as lkapi:
+            await lkapi.sip.send_dtmf(
+                api.SendDTMFRequest(
+                    room_name=room.name,
+                    participant_identity=sip_identity,
+                    digits=DTMF_DIGIT,
+                )
+            )
+        logger.info("Sent DTMF digit '%s' once to accept call.", DTMF_DIGIT)
+    except Exception as exc:
+        logger.warning("DTMF send failed: %s", exc)
 
 
 @server.rtc_session(agent_name="voice-assistant")
 async def entrypoint(ctx: JobContext) -> None:
-    call_start = time.monotonic()
-    logged_usage = False
-
-    async def record_call_duration() -> None:
-        nonlocal logged_usage
-        if logged_usage:
-            return
-        logged_usage = True
-        elapsed_minutes = max(0.1, (time.monotonic() - call_start) / 60.0)
-        await _post_tool(
-            "/tools/log_call", {"minutes": round(elapsed_minutes, 2)}, timeout=5.0
-        )
-
-    ctx.add_shutdown_callback(record_call_duration)
-
+    start_ts = time.monotonic()
     await ctx.connect()
+    dtmf_task = asyncio.create_task(_send_dtmf_once(ctx))
 
     session = AgentSession(
-        llm=google.realtime.RealtimeModel(voice=GEMINI_VOICE),
+        llm=google.realtime.RealtimeModel(voice="Kore"),
     )
 
-    await session.start(room=ctx.room, agent=PhoneAssistantAgent())
+    async def _log_usage() -> None:
+        elapsed_min = (time.monotonic() - start_ts) / 60.0
+        await _post_tool("/tools/log_call", {"minutes": elapsed_min})
 
-    if DTMF_DIGIT:
-        await asyncio.sleep(max(0.0, DTMF_DELAY_SEC))
-        await _send_dtmf_once(ctx.room, DTMF_DIGIT)
-        await asyncio.sleep(max(0.0, POST_DTMF_PAUSE_SEC))
+    ctx.add_shutdown_callback(_log_usage)
 
+    await session.start(agent=KorePhoneAgent(), room=ctx.room)
+    await dtmf_task
+    await asyncio.sleep(POST_DTMF_PAUSE_SEC)
     await session.generate_reply(
-        instructions='Say only "Hello." and nothing else.'
+        instructions="Greet the caller casually in one short sentence. Never say 'How may I help you today?' or 'How may I assist you today?'."
     )
 
 
 if __name__ == "__main__":
     cli.run_app(server)
-

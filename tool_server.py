@@ -10,13 +10,15 @@ from urllib.parse import quote_plus
 from zoneinfo import ZoneInfo
 
 import httpx
-from fastapi import FastAPI
+from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel
 
 app = FastAPI(title="Zero-Cost Multi-Tool Voice Server")
 
 DEFAULT_TZ_NAME = os.getenv("DEFAULT_TIMEZONE", "America/Los_Angeles")
 DEFAULT_TZ = ZoneInfo(DEFAULT_TZ_NAME)
+TOOL_API_KEY = os.getenv("TOOL_API_KEY", "").strip()
+USAGE_FILE = os.getenv("USAGE_FILE", "/tmp/voice_usage.json")
 
 FINNHUB_API_KEY = os.getenv("FINNHUB_API_KEY", "").strip()
 TAVILY_API_KEY = os.getenv("TAVILY_API_KEY", "").strip()
@@ -26,7 +28,12 @@ TMDB_API_KEY = os.getenv("TMDB_API_KEY", "").strip()
 OMDB_API_KEY = os.getenv("OMDB_API_KEY", "").strip()
 
 USER_AGENT = "ZeroCostVoiceAssistant/1.0 (contact@example.com)"
-TIMEOUT_SEC = 2.8
+TIMEOUT_SEC = 3.5
+
+
+def _verify_api_key(x_api_key: Optional[str]) -> None:
+    if TOOL_API_KEY and (x_api_key or "").strip() != TOOL_API_KEY:
+        raise HTTPException(status_code=401, detail="Unauthorized")
 
 
 class QueryRequest(BaseModel):
@@ -92,6 +99,34 @@ def _format_ts(ts_ms_or_sec: Optional[float], tz_name: Optional[str] = None) -> 
     tz = ZoneInfo(tz_name) if tz_name else DEFAULT_TZ
     dt = datetime.fromtimestamp(sec, tz=timezone.utc).astimezone(tz)
     return dt.strftime("%Y-%m-%d %I:%M %p %Z")
+
+
+def _load_usage() -> Dict[str, Any]:
+    default = {"total_calls": 0, "total_minutes": 0.0, "last_call_at": None}
+    try:
+        if os.path.exists(USAGE_FILE):
+            with open(USAGE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return {
+                        "total_calls": int(data.get("total_calls", 0)),
+                        "total_minutes": float(data.get("total_minutes", 0.0)),
+                        "last_call_at": data.get("last_call_at"),
+                    }
+    except Exception:
+        pass
+    return default
+
+
+def _save_usage(data: Dict[str, Any]) -> None:
+    try:
+        parent = os.path.dirname(USAGE_FILE)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(USAGE_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+    except Exception:
+        pass
 
 
 async def _get_json(url: str, params: Optional[Dict[str, Any]] = None, headers: Optional[Dict[str, str]] = None, timeout: float = TIMEOUT_SEC) -> Optional[Any]:
@@ -181,13 +216,27 @@ def _parse_rss_items(xml_text: str, limit: int = 5) -> List[Dict[str, str]]:
 
 
 # ==============================================================================
-# 0. QUOTE, CALL LOGGING, EMAIL/SMS & USAGE ENDPOINTS (MATCHES hello.py)
+# 0. QUOTE, USAGE TRACKING & DEFERRED EMAIL/SMS ENDPOINTS
 # ==============================================================================
 @app.post("/tools/get_quote")
-async def get_quote(req: QuoteRequest) -> Dict[str, Any]:
+async def get_quote(req: QuoteRequest, x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    _verify_api_key(x_api_key)
     sym = (req.symbol or "").strip().upper()
     if not sym:
-        return {"result": "Please specify a ticker or crypto symbol."}
+        return {"result": "Need a ticker or crypto symbol for that."}
+
+    if sym in ("BTC", "BTC-USD", "BTCUSD", "BITCOIN"):
+        cg = await _get_json(
+            "https://api.coingecko.com/api/v3/simple/price",
+            params={"ids": "bitcoin", "vs_currencies": "usd", "include_24hr_change": "true"},
+        )
+        if isinstance(cg, dict) and isinstance(cg.get("bitcoin"), dict) and cg["bitcoin"].get("usd") is not None:
+            price = float(cg["bitcoin"]["usd"])
+            chg = cg["bitcoin"].get("usd_24h_change")
+            msg = f"Bitcoin is around ${price:,.2f}"
+            if chg is not None:
+                msg += f" ({float(chg):+.2f}% over 24 hours)"
+            return {"result": msg + "."}
 
     if FINNHUB_API_KEY and "-" not in sym and "=" not in sym:
         data = await _get_json(
@@ -195,12 +244,12 @@ async def get_quote(req: QuoteRequest) -> Dict[str, Any]:
             params={"symbol": sym, "token": FINNHUB_API_KEY},
         )
         if isinstance(data, dict) and data.get("c"):
-            price = data["c"]
+            price = float(data["c"])
             change = data.get("d")
             pct = data.get("dp")
-            msg = f"{sym} is trading at ${price:,.2f}"
+            msg = f"{sym} is at ${price:,.2f}"
             if change is not None and pct is not None:
-                msg += f" ({change:+.2f}, {pct:+.2f}%)"
+                msg += f" ({float(change):+.2f}, {float(pct):+.2f}%)"
             return {"result": msg + "."}
 
     yahoo = await _get_json(
@@ -214,49 +263,72 @@ async def get_quote(req: QuoteRequest) -> Dict[str, Any]:
             price = meta.get("regularMarketPrice")
             prev = meta.get("chartPreviousClose") or meta.get("previousClose")
             if price is not None:
-                msg = f"{sym} is trading at ${float(price):,.2f}"
+                msg = f"{sym} is at ${float(price):,.2f}"
                 if prev:
                     diff = float(price) - float(prev)
                     pct = (diff / float(prev)) * 100.0 if float(prev) else 0.0
                     msg += f" ({diff:+,.2f}, {pct:+.2f}%)"
                 return {"result": msg + "."}
 
-    return {"result": f"Could not retrieve a live quote for {sym} right now."}
+    fb = await search_chain(f"{sym} price USD today", limit=2)
+    if fb:
+        return {"result": f"{fb[0]['title']}: {fb[0]['snippet']}"}
+
+    return {"result": f"Couldn't pull a live quote for {sym} right now."}
 
 
 @app.post("/tools/log_call")
-async def log_call(req: LogCallRequest) -> Dict[str, Any]:
-    return {"status": "logged", "minutes": round(req.minutes, 2)}
+async def log_call(req: LogCallRequest, x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    _verify_api_key(x_api_key)
+    mins = max(0.0, float(req.minutes or 0.0))
+    usage = _load_usage()
+    usage["total_calls"] = int(usage["total_calls"]) + 1
+    usage["total_minutes"] = round(float(usage["total_minutes"]) + mins, 2)
+    usage["last_call_at"] = _now_local().isoformat()
+    _save_usage(usage)
+    return {"status": "logged", "minutes": round(mins, 2), "usage": usage, "result": "Call logged."}
 
 
 @app.post("/tools/get_usage")
-async def get_usage() -> Dict[str, Any]:
-    return {"result": "Usage tracking is not connected to persistent storage on this tool server yet."}
+async def get_usage(x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    _verify_api_key(x_api_key)
+    usage = _load_usage()
+    msg = (
+        f"Total calls: {usage['total_calls']}, "
+        f"total minutes: {usage['total_minutes']:.2f}"
+        + (f", last call: {usage['last_call_at']}." if usage["last_call_at"] else ".")
+    )
+    return {"usage": usage, "result": msg}
 
 
 @app.post("/tools/read_emails")
-async def read_emails(req: EmailReadRequest) -> Dict[str, Any]:
-    return {"result": "Gmail is not connected yet."}
+async def read_emails(req: EmailReadRequest, x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    _verify_api_key(x_api_key)
+    return {"result": "Email isn't hooked up yet."}
 
 
 @app.post("/tools/send_email")
-async def send_email(req: EmailSendRequest) -> Dict[str, Any]:
-    return {"result": "Gmail is not connected yet."}
+async def send_email(req: EmailSendRequest, x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    _verify_api_key(x_api_key)
+    return {"result": "Email isn't hooked up yet."}
 
 
 @app.post("/tools/trash_email")
-async def trash_email(req: EmailTrashRequest) -> Dict[str, Any]:
-    return {"result": "Gmail is not connected yet."}
+async def trash_email(req: EmailTrashRequest, x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    _verify_api_key(x_api_key)
+    return {"result": "Email isn't hooked up yet."}
 
 
 @app.post("/tools/send_sms")
-async def send_sms(req: SmsSendRequest) -> Dict[str, Any]:
-    return {"result": "SMS sending is not connected yet."}
+async def send_sms(req: SmsSendRequest, x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    _verify_api_key(x_api_key)
+    return {"result": "Texts aren't hooked up yet."}
 
 
 @app.post("/tools/read_sms")
-async def read_sms(req: SmsReadRequest) -> Dict[str, Any]:
-    return {"result": "SMS reading is not connected yet."}
+async def read_sms(req: SmsReadRequest, x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    _verify_api_key(x_api_key)
+    return {"result": "Texts aren't hooked up yet."}
 
 
 # ==============================================================================
@@ -265,6 +337,7 @@ async def read_sms(req: SmsReadRequest) -> Dict[str, Any]:
 CITY_TIMEZONES: Dict[str, str] = {
     "los angeles": "America/Los_Angeles",
     "california": "America/Los_Angeles",
+    "sacramento": "America/Los_Angeles",
     "san francisco": "America/Los_Angeles",
     "san diego": "America/Los_Angeles",
     "fresno": "America/Los_Angeles",
@@ -317,16 +390,19 @@ def resolve_timezone(location_or_tz: Optional[str]) -> Tuple[str, ZoneInfo]:
 
 
 @app.post("/tools/get_time")
-async def get_time(req: QueryRequest) -> Dict[str, Any]:
+async def get_time(req: QueryRequest, x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    _verify_api_key(x_api_key)
     target = req.tz_name or req.location or req.query
     tz_id, tz = resolve_timezone(target)
     now = datetime.now(tz)
+    summary = f"It is {now.strftime('%I:%M %p')} on {now.strftime('%A, %B %d, %Y')} in California." if tz_id == "America/Los_Angeles" else f"It is {now.strftime('%I:%M %p')} on {now.strftime('%A, %B %d, %Y')} ({tz_id})."
     return {
         "timezone": tz_id,
         "date": now.strftime("%A, %B %d, %Y"),
         "time": now.strftime("%I:%M:%S %p"),
         "iso": now.isoformat(),
-        "summary": f"It is {now.strftime('%I:%M %p')} on {now.strftime('%A, %B %d, %Y')} ({tz_id}).",
+        "summary": summary,
+        "result": summary,
     }
 
 
@@ -399,7 +475,8 @@ def _convert_units(val: float, u_from: str, u_to: str) -> Optional[float]:
 
 
 @app.post("/tools/convert_units")
-async def convert_units(req: QueryRequest) -> Dict[str, Any]:
+async def convert_units(req: QueryRequest, x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    _verify_api_key(x_api_key)
     val = req.value
     u_from = req.from_unit
     u_to = req.to_unit
@@ -412,19 +489,23 @@ async def convert_units(req: QueryRequest) -> Dict[str, Any]:
             u_to = m.group(3)
 
     if val is None or not u_from or not u_to:
-        return {"error": "Could not parse conversion value or units.", "summary": "Please specify the number and source/target units."}
+        msg = "Need the number and both units to convert."
+        return {"error": msg, "summary": msg, "result": msg}
 
     converted = _convert_units(val, u_from, u_to)
     if converted is None:
-        return {"error": f"Unsupported unit pair: {u_from} -> {u_to}", "summary": f"I cannot convert {u_from} to {u_to} directly."}
+        msg = f"Can't convert {u_from} to {u_to} directly."
+        return {"error": msg, "summary": msg, "result": msg}
 
     rounded = round(converted, 4)
+    summary = f"{val} {u_from} is {rounded} {u_to}."
     return {
         "value": val,
         "from_unit": u_from,
         "to_unit": u_to,
-        "result": rounded,
-        "summary": f"{val} {u_from} equals {rounded} {u_to}.",
+        "result": summary,
+        "converted": rounded,
+        "summary": summary,
     }
 
 
@@ -522,15 +603,19 @@ async def search_chain(query: str, limit: int = 5) -> List[Dict[str, str]]:
 
 
 @app.post("/tools/web_search")
-async def web_search(req: QueryRequest) -> Dict[str, Any]:
+async def web_search(req: QueryRequest, x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    _verify_api_key(x_api_key)
     results = await search_chain(req.query)
     if not results:
-        return {"results": [], "summary": f"No search results found for '{req.query}'."}
+        msg = f"Nothing came back for '{req.query}'."
+        return {"results": [], "summary": msg, "result": msg}
     lines = [f"- {r['title']}: {r['snippet']}" for r in results[:3]]
+    summary = "\n".join(lines)
     return {
         "results": results,
         "source": results[0]["source"],
-        "summary": "\n".join(lines),
+        "summary": summary,
+        "result": summary,
     }
 
 
@@ -580,7 +665,8 @@ async def _fetch_feed_chain(feeds: List[Tuple[str, str]], limit: int = 5) -> Tup
 
 
 @app.post("/tools/get_news")
-async def get_news(req: QueryRequest) -> Dict[str, Any]:
+async def get_news(req: QueryRequest, x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    _verify_api_key(x_api_key)
     q = (req.query or "").strip()
     cat = (req.category or "").strip().lower()
     lean = (req.lean or "conservative").strip().lower()
@@ -616,17 +702,20 @@ async def get_news(req: QueryRequest) -> Dict[str, Any]:
                 if n.get("headline")
             ]
             if items:
-                return {"category": "markets", "source": "Finnhub", "items": items, "summary": "\n".join(f"- {i['title']}" for i in items)}
+                summary = "\n".join(f"- {i['title']}" for i in items)
+                return {"category": "markets", "source": "Finnhub", "items": items, "summary": summary, "result": summary}
 
     if cat == "markets":
         src_name, items = await _fetch_feed_chain(MARKET_NEWS_FEEDS)
         if items:
-            return {"category": "markets", "source": src_name, "items": items, "summary": "\n".join(f"- {i['title']}" for i in items)}
+            summary = "\n".join(f"- {i['title']}" for i in items)
+            return {"category": "markets", "source": src_name, "items": items, "summary": summary, "result": summary}
 
     if cat == "space":
         src_name, items = await _fetch_feed_chain(SPACE_NEWS_FEEDS)
         if items:
-            return {"category": "space", "source": src_name, "items": items, "summary": "\n".join(f"- {i['title']}" for i in items)}
+            summary = "\n".join(f"- {i['title']}" for i in items)
+            return {"category": "space", "source": src_name, "items": items, "summary": summary, "result": summary}
 
     if cat == "local":
         local_q = loc or q or "local news"
@@ -634,7 +723,8 @@ async def get_news(req: QueryRequest) -> Dict[str, Any]:
         xml_text = await _get_text(gn_url)
         items = _parse_rss_items(xml_text or "", limit=5)
         if items:
-            return {"category": "local", "location": local_q, "source": "Google News RSS", "items": items, "summary": "\n".join(f"- {i['title']}" for i in items)}
+            summary = "\n".join(f"- {i['title']}" for i in items)
+            return {"category": "local", "location": local_q, "source": "Google News RSS", "items": items, "summary": summary, "result": summary}
 
     if cat == "politics":
         if lean in ("liberal", "mainstream", "left", "center"):
@@ -648,11 +738,13 @@ async def get_news(req: QueryRequest) -> Dict[str, Any]:
             xml_text = await _get_text(gn_url)
             q_items = _parse_rss_items(xml_text or "", limit=5)
             if q_items:
-                return {"category": "politics", "lean": lean, "source": "Google News RSS", "items": q_items, "summary": "\n".join(f"- {i['title']}" for i in q_items)}
+                summary = "\n".join(f"- {i['title']}" for i in q_items)
+                return {"category": "politics", "lean": lean, "source": "Google News RSS", "items": q_items, "summary": summary, "result": summary}
 
         src_name, items = await _fetch_feed_chain(primary_feeds)
         if items:
-            return {"category": "politics", "lean": lean, "source": src_name, "items": items, "summary": "\n".join(f"- {i['title']}" for i in items)}
+            summary = "\n".join(f"- {i['title']}" for i in items)
+            return {"category": "politics", "lean": lean, "source": src_name, "items": items, "summary": summary, "result": summary}
 
     wire_queries = []
     if q:
@@ -669,13 +761,16 @@ async def get_news(req: QueryRequest) -> Dict[str, Any]:
         xml_text = await _get_text(gn_url)
         items = _parse_rss_items(xml_text or "", limit=5)
         if items:
-            return {"category": cat, "source": "Google News RSS", "items": items, "summary": "\n".join(f"- {i['title']}" for i in items)}
+            summary = "\n".join(f"- {i['title']}" for i in items)
+            return {"category": cat, "source": "Google News RSS", "items": items, "summary": summary, "result": summary}
 
     fb = await search_chain(f"{q or 'latest news'} news headlines", limit=4)
     if fb:
-        return {"category": cat, "source": fb[0]["source"], "items": fb, "summary": "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)}
+        summary = "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)
+        return {"category": cat, "source": fb[0]["source"], "items": fb, "summary": summary, "result": summary}
 
-    return {"category": cat, "items": [], "summary": "Could not retrieve fresh news headlines at the moment."}
+    msg = "Couldn't pull fresh headlines right now."
+    return {"category": cat, "items": [], "summary": msg, "result": msg}
 
 
 # ==============================================================================
@@ -710,84 +805,60 @@ def _detect_pair(query: str, base: Optional[str], quote: Optional[str]) -> Tuple
 
 
 @app.post("/tools/get_fx")
-async def get_fx(req: QueryRequest) -> Dict[str, Any]:
+async def get_fx(req: QueryRequest, x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    _verify_api_key(x_api_key)
     base_code, quote_code = _detect_pair(req.query, req.base, req.quote)
     if base_code == quote_code:
-        return {"base": base_code, "quote": quote_code, "rate": 1.0, "summary": f"1 {base_code} equals 1.0 {quote_code}."}
+        msg = f"1 {base_code} is 1.0 {quote_code}."
+        return {"base": base_code, "quote": quote_code, "rate": 1.0, "summary": msg, "result": msg}
 
     v2 = await _get_json(f"https://api.frankfurter.dev/v2/rate/{base_code.lower()}/{quote_code.lower()}")
     if isinstance(v2, dict) and v2.get("rate") is not None:
         rate = float(v2["rate"])
         dt = v2.get("date", _now_local().strftime("%Y-%m-%d"))
-        return {
-            "base": base_code,
-            "quote": quote_code,
-            "rate": rate,
-            "date": dt,
-            "source": "Frankfurter v2",
-            "summary": f"1 {base_code} is {rate} {quote_code} (as of {dt}).",
-        }
+        msg = f"1 {base_code} is {rate} {quote_code} (as of {dt})."
+        return {"base": base_code, "quote": quote_code, "rate": rate, "date": dt, "source": "Frankfurter v2", "summary": msg, "result": msg}
 
     v1 = await _get_json("https://api.frankfurter.dev/v1/latest", params={"base": base_code, "symbols": quote_code})
     if isinstance(v1, dict) and isinstance(v1.get("rates"), dict) and quote_code in v1["rates"]:
         rate = float(v1["rates"][quote_code])
         dt = v1.get("date", _now_local().strftime("%Y-%m-%d"))
-        return {
-            "base": base_code,
-            "quote": quote_code,
-            "rate": rate,
-            "date": dt,
-            "source": "Frankfurter v1",
-            "summary": f"1 {base_code} is {rate} {quote_code} (as of {dt}).",
-        }
+        msg = f"1 {base_code} is {rate} {quote_code} (as of {dt})."
+        return {"base": base_code, "quote": quote_code, "rate": rate, "date": dt, "source": "Frankfurter v1", "summary": msg, "result": msg}
 
     er = await _get_json(f"https://open.er-api.com/v6/latest/{base_code}")
     if isinstance(er, dict) and isinstance(er.get("rates"), dict) and quote_code in er["rates"]:
         rate = float(er["rates"][quote_code])
-        return {
-            "base": base_code,
-            "quote": quote_code,
-            "rate": rate,
-            "source": "OpenER-API",
-            "summary": f"1 {base_code} is {rate} {quote_code}.",
-        }
+        msg = f"1 {base_code} is {rate} {quote_code}."
+        return {"base": base_code, "quote": quote_code, "rate": rate, "source": "OpenER-API", "summary": msg, "result": msg}
 
-    return {"base": base_code, "quote": quote_code, "summary": f"Could not retrieve exchange rate for {base_code}/{quote_code}."}
+    msg = f"Couldn't pull the rate for {base_code} to {quote_code}."
+    return {"base": base_code, "quote": quote_code, "summary": msg, "result": msg}
 
 
 # ==============================================================================
 # 6. HOLIDAY CALENDAR DATES (NAGER.DATE v4)
 # ==============================================================================
 @app.post("/tools/get_holidays")
-async def get_holidays(req: QueryRequest) -> Dict[str, Any]:
+async def get_holidays(req: QueryRequest, x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    _verify_api_key(x_api_key)
     country = (req.country_code or "US").strip().upper()
     year = req.year or _now_local().year
     data = await _get_json(f"https://nagerholidays.com/api/v4/Holidays/{country}/{year}")
     if isinstance(data, list) and data:
-        holidays = [
-            {
-                "date": h.get("date"),
-                "name": h.get("name"),
-                "types": h.get("holidayTypes", []),
-            }
-            for h in data
-        ]
-        summary_lines = [f"- {h['date']}: {h['name']}" for h in holidays[:12]]
-        return {
-            "country": country,
-            "year": year,
-            "source": "Nager.Date v4",
-            "holidays": holidays,
-            "summary": f"{country} holidays in {year}:\n" + "\n".join(summary_lines),
-        }
-    return {"country": country, "year": year, "holidays": [], "summary": f"No holiday data found for {country} in {year}."}
+        holidays = [{"date": h.get("date"), "name": h.get("name"), "types": h.get("holidayTypes", [])} for h in data]
+        summary = f"{country} holidays in {year}:\n" + "\n".join(f"- {h['date']}: {h['name']}" for h in holidays[:12])
+        return {"country": country, "year": year, "source": "Nager.Date v4", "holidays": holidays, "summary": summary, "result": summary}
+    msg = f"No holiday dates found for {country} in {year}."
+    return {"country": country, "year": year, "holidays": [], "summary": msg, "result": msg}
 
 
 # ==============================================================================
 # 7. EARTHQUAKES (USGS FDSN GEOJSON + WEB SEARCH FALLBACK)
 # ==============================================================================
 @app.post("/tools/get_earthquakes")
-async def get_earthquakes(req: QueryRequest) -> Dict[str, Any]:
+async def get_earthquakes(req: QueryRequest, x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    _verify_api_key(x_api_key)
     days = req.days if req.days and req.days > 0 else 7
     min_mag = req.min_magnitude if req.min_magnitude is not None else 2.5
     now_utc = datetime.now(timezone.utc)
@@ -810,41 +881,37 @@ async def get_earthquakes(req: QueryRequest) -> Dict[str, Any]:
         for feat in geo["features"][:6]:
             props = feat.get("properties", {})
             geom = feat.get("geometry", {}).get("coordinates", [None, None, None])
-            mag = props.get("mag")
-            place = props.get("place", "Unknown location")
-            when_str = _format_ts(props.get("time"), req.tz_name)
-            depth_km = geom[2] if len(geom) >= 3 else None
             quakes.append({
-                "magnitude": mag,
-                "place": place,
-                "time": when_str,
-                "depth_km": depth_km,
+                "magnitude": props.get("mag"),
+                "place": props.get("place", "Unknown location"),
+                "time": _format_ts(props.get("time"), req.tz_name or "America/Los_Angeles"),
+                "depth_km": geom[2] if len(geom) >= 3 else None,
             })
-        summary_lines = [f"- M{q['magnitude']} — {q['place']} ({q['time']})" for q in quakes]
-        return {
-            "source": "USGS",
-            "earthquakes": quakes,
-            "summary": "Recent earthquakes:\n" + "\n".join(summary_lines),
-        }
+        summary = "Recent earthquakes:\n" + "\n".join(f"- M{q['magnitude']} — {q['place']} ({q['time']})" for q in quakes)
+        return {"source": "USGS", "earthquakes": quakes, "summary": summary, "result": summary}
 
     fb = await search_chain(f"recent earthquakes {req.location or req.query or 'worldwide'}", limit=4)
     if fb:
-        return {"source": fb[0]["source"], "results": fb, "summary": "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)}
+        summary = "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)
+        return {"source": fb[0]["source"], "results": fb, "summary": summary, "result": summary}
 
-    return {"earthquakes": [], "summary": "No recent earthquake events matched your criteria."}
+    msg = "No recent quakes matched that."
+    return {"earthquakes": [], "summary": msg, "result": msg}
 
 
 # ==============================================================================
-# 8. BUSINESS / AGENCY / COMPANY LOOKUP (ADDRESS, PHONE, PUBLIC EMAIL)
+# 8. BUSINESS / AGENCY / COMPANY LOOKUP
 # ==============================================================================
 EMAIL_REGEX = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
 
 
 @app.post("/tools/lookup_business")
-async def lookup_business(req: QueryRequest) -> Dict[str, Any]:
+async def lookup_business(req: QueryRequest, x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    _verify_api_key(x_api_key)
     target = (req.query or "").strip()
     if not target:
-        return {"summary": "Please specify the company, business, or agency name."}
+        msg = "Give me the name of the business or agency."
+        return {"summary": msg, "result": msg}
 
     osm = await _get_json(
         "https://nominatim.openstreetmap.org/search",
@@ -855,131 +922,83 @@ async def lookup_business(req: QueryRequest) -> Dict[str, Any]:
     phone = ""
     email = ""
     website = ""
-    lat = None
-    lon = None
-
     if isinstance(osm, list) and osm:
         top = osm[0]
         address = top.get("display_name", "")
-        lat = top.get("lat")
-        lon = top.get("lon")
         extratags = top.get("extratags") or {}
         phone = extratags.get("phone") or extratags.get("contact:phone") or ""
         email = extratags.get("email") or extratags.get("contact:email") or ""
         website = extratags.get("website") or extratags.get("contact:website") or ""
 
     search_results = await search_chain(f"{target} address phone number email contact", limit=5)
-    found_emails: List[str] = []
-    if email:
-        found_emails.append(email)
-
+    found_emails: List[str] = [email] if email else []
     for r in search_results:
         blob = f"{r.get('title', '')} {r.get('snippet', '')}"
         for match in EMAIL_REGEX.findall(blob):
-            low_m = match.lower()
-            if not low_m.endswith((".png", ".jpg", ".jpeg", ".gif", ".webp")) and match not in found_emails:
+            if not match.lower().endswith((".png", ".jpg", ".jpeg", ".gif", ".webp")) and match not in found_emails:
                 found_emails.append(match)
         if not phone:
             pm = re.search(r"(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}", blob)
             if pm:
                 phone = pm.group(0)
 
-    if not found_emails and search_results:
-        for r in search_results[:2]:
-            url = r.get("url", "")
-            if url and any(k in url.lower() for k in ("contact", ".gov", "support", "about")):
-                html_txt = await _get_text(url, timeout=2.0)
-                if html_txt:
-                    for match in EMAIL_REGEX.findall(html_txt):
-                        if match not in found_emails and not match.endswith((".png", ".js", ".css")):
-                            found_emails.append(match)
-                            break
-                if found_emails:
-                    break
-
-    parts = [f"Name/Query: {target}"]
+    parts = [f"Name: {target}"]
     if address:
         parts.append(f"Address: {address}")
     if phone:
         parts.append(f"Phone: {phone}")
     if found_emails:
         parts.append(f"Email: {', '.join(found_emails[:3])}")
-    else:
-        parts.append("Email: No public email address directly listed (may use an online contact form or phone line).")
     if website:
         parts.append(f"Website: {website}")
-
-    return {
-        "query": target,
-        "address": address,
-        "phone": phone,
-        "emails": found_emails[:3],
-        "lat": lat,
-        "lon": lon,
-        "search_results": search_results[:3],
-        "summary": "\n".join(parts),
-    }
+    summary = "\n".join(parts)
+    return {"query": target, "address": address, "phone": phone, "emails": found_emails[:3], "summary": summary, "result": summary}
 
 
 # ==============================================================================
-# 9. MUSIC & MOVIES (MUSICBRAINZ / ITUNES / TMDB / OMDB + SEARCH CHAIN)
+# 9. MUSIC & MOVIES
 # ==============================================================================
 @app.post("/tools/lookup_media")
-async def lookup_media(req: QueryRequest) -> Dict[str, Any]:
+async def lookup_media(req: QueryRequest, x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    _verify_api_key(x_api_key)
     q = (req.query or "").strip()
-    ql = q.lower()
     if not q:
-        return {"summary": "Please specify a band, album, song, movie, or actor."}
+        msg = "Give me the band, song, album, or movie."
+        return {"summary": msg, "result": msg}
 
+    ql = q.lower()
     is_music = any(k in ql for k in ("album", "song", "songs", "tracklist", "band", "singer", "artist", "discography"))
     is_movie = any(k in ql for k in ("movie", "film", "actress", "actor", "cast", "character", "director", "scene"))
 
     if is_music and not is_movie:
         mb = await _get_json("https://musicbrainz.org/ws/2/release-group", params={"query": q, "fmt": "json", "limit": 5})
         if isinstance(mb, dict) and isinstance(mb.get("release-groups"), list) and mb["release-groups"]:
-            rgs = mb["release-groups"]
             lines = []
-            for rg in rgs[:5]:
-                title = rg.get("title", "")
-                date = rg.get("first-release-date", "")
+            for rg in mb["release-groups"][:5]:
                 artists = ", ".join(ac.get("name", "") for ac in rg.get("artist-credit", []) if isinstance(ac, dict) and ac.get("name"))
-                lines.append(f"- {title} ({date or 'n/a'}) by {artists or q}")
-            return {"source": "MusicBrainz", "results": rgs[:5], "summary": "\n".join(lines)}
-
-        itunes = await _get_json("https://itunes.apple.com/search", params={"term": q, "limit": 5})
-        if isinstance(itunes, dict) and isinstance(itunes.get("results"), list) and itunes["results"]:
-            lines = []
-            for it in itunes["results"][:5]:
-                lines.append(f"- {it.get('collectionName') or it.get('trackName')} — {it.get('artistName')} ({it.get('releaseDate', '')[:4]})")
-            return {"source": "iTunes", "results": itunes["results"][:5], "summary": "\n".join(lines)}
+                lines.append(f"- {rg.get('title', '')} ({rg.get('first-release-date') or 'n/a'}) by {artists or q}")
+            summary = "\n".join(lines)
+            return {"source": "MusicBrainz", "summary": summary, "result": summary}
 
     if is_movie and TMDB_API_KEY:
         cleaned_q = re.sub(r"\b(movie|film|who is the actress in|who played|character)\b", "", q, flags=re.I).strip() or q
-        tmdb = await _get_json(
-            "https://api.themoviedb.org/3/search/movie",
-            params={"api_key": TMDB_API_KEY, "query": cleaned_q},
-        )
+        tmdb = await _get_json("https://api.themoviedb.org/3/search/movie", params={"api_key": TMDB_API_KEY, "query": cleaned_q})
         if isinstance(tmdb, dict) and isinstance(tmdb.get("results"), list) and tmdb["results"]:
             m0 = tmdb["results"][0]
-            mid = m0.get("id")
-            credits = await _get_json(f"https://api.themoviedb.org/3/movie/{mid}/credits", params={"api_key": TMDB_API_KEY}) if mid else None
-            cast_names = []
-            if isinstance(credits, dict) and isinstance(credits.get("cast"), list):
-                cast_names = [f"{c.get('name')} as {c.get('character')}" for c in credits["cast"][:6]]
             summary = f"{m0.get('title')} ({m0.get('release_date', '')[:4]}): {m0.get('overview', '')}"
-            if cast_names:
-                summary += "\nCast: " + "; ".join(cast_names)
-            return {"source": "TMDB", "movie": m0, "cast": cast_names, "summary": summary}
+            return {"source": "TMDB", "summary": summary, "result": summary}
 
-    fb = await search_chain(q, limit=5)
+    fb = await search_chain(q, limit=4)
     if fb:
-        return {"source": fb[0]["source"], "results": fb, "summary": "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)}
+        summary = "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)
+        return {"source": fb[0]["source"], "summary": summary, "result": summary}
 
-    return {"summary": f"Could not find media information for '{q}'."}
+    msg = f"Couldn't find media info for '{q}'."
+    return {"summary": msg, "result": msg}
 
 
 # ==============================================================================
-# 10. DISTANCE & TRAVEL TIME (HAVERSINE + OSRM + SEARCH FALLBACK)
+# 10. DISTANCE & TRAVEL TIME
 # ==============================================================================
 def _haversine_miles(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     r_miles = 3958.7613
@@ -1002,28 +1021,22 @@ async def _geocode_city(place: str) -> Optional[Tuple[float, float, str]]:
 
 
 @app.post("/tools/get_distance")
-async def get_distance(req: QueryRequest) -> Dict[str, Any]:
+async def get_distance(req: QueryRequest, x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    _verify_api_key(x_api_key)
     origin = (req.origin or "").strip()
     dest = (req.destination or "").strip()
-
     if not origin or not dest:
         m = re.search(r"(?:from|between)\s+(.+?)\s+(?:to|and)\s+(.+?)(?:\?|$|by\b)", req.query or "", flags=re.I)
         if m:
-            origin = m.group(1).strip()
-            dest = m.group(2).strip()
-
+            origin, dest = m.group(1).strip(), m.group(2).strip()
     if not origin or not dest:
-        return {"summary": "Please provide both an origin and a destination."}
+        msg = "Need both a starting point and a destination."
+        return {"summary": msg, "result": msg}
 
     g1 = await _geocode_city(origin)
     g2 = await _geocode_city(dest)
-
-    straight_miles: Optional[float] = None
-    straight_km: Optional[float] = None
     if g1 and g2:
         straight_miles = round(_haversine_miles(g1[0], g1[1], g2[0], g2[1]), 1)
-        straight_km = round(straight_miles * 1.609344, 1)
-
         osrm_url = f"https://router.project-osrm.org/route/v1/driving/{g1[1]},{g1[0]};{g2[1]},{g2[0]}"
         route = await _get_json(osrm_url, params={"overview": "false"})
         if isinstance(route, dict) and isinstance(route.get("routes"), list) and route["routes"]:
@@ -1033,91 +1046,54 @@ async def get_distance(req: QueryRequest) -> Dict[str, Any]:
             hours = int(drive_sec // 3600)
             mins = int((drive_sec % 3600) // 60)
             dur_str = f"{hours} hr {mins} min" if hours else f"{mins} min"
-            return {
-                "origin": origin,
-                "destination": dest,
-                "driving_miles": drive_miles,
-                "driving_duration": dur_str,
-                "straight_line_miles": straight_miles,
-                "straight_line_km": straight_km,
-                "source": "OSRM + Haversine",
-                "summary": f"Driving from {origin} to {dest} is about {drive_miles} miles ({dur_str}). Straight-line distance is {straight_miles} miles ({straight_km} km).",
-            }
-
-        return {
-            "origin": origin,
-            "destination": dest,
-            "straight_line_miles": straight_miles,
-            "straight_line_km": straight_km,
-            "source": "Haversine",
-            "summary": f"Straight-line distance from {origin} to {dest} is about {straight_miles} miles ({straight_km} km).",
-        }
+            msg = f"Driving from {origin} to {dest} is about {drive_miles} miles ({dur_str}). Straight line is {straight_miles} miles."
+            return {"summary": msg, "result": msg}
+        msg = f"Straight-line distance from {origin} to {dest} is about {straight_miles} miles."
+        return {"summary": msg, "result": msg}
 
     fb = await search_chain(f"distance and driving time from {origin} to {dest}", limit=3)
     if fb:
-        return {"source": fb[0]["source"], "results": fb, "summary": "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)}
+        summary = "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)
+        return {"summary": summary, "result": summary}
 
-    return {"summary": f"Could not compute distance between {origin} and {dest}."}
+    msg = f"Couldn't figure out the distance between {origin} and {dest}."
+    return {"summary": msg, "result": msg}
 
 
 # ==============================================================================
-# 11. MEDICATIONS (OPENFDA DRUG LABEL + DAILYMED + SEARCH FALLBACK)
+# 11. MEDICATIONS
 # ==============================================================================
 @app.post("/tools/lookup_medication")
-async def lookup_medication(req: QueryRequest) -> Dict[str, Any]:
+async def lookup_medication(req: QueryRequest, x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    _verify_api_key(x_api_key)
     drug = (req.query or "").strip()
     if not drug:
-        return {"summary": "Please name the medication you would like information about."}
+        msg = "Which medication are you asking about?"
+        return {"summary": msg, "result": msg}
 
     cleaned = re.sub(r"\b(medication|drug|medicine|pill|side effects|dosage|uses|for|what is)\b", "", drug, flags=re.I).strip() or drug
-
-    fda = await _get_json(
-        "https://api.fda.gov/drug/label.json",
-        params={"search": f'openfda.brand_name:"{cleaned}" OR openfda.generic_name:"{cleaned}"', "limit": 1},
-    )
+    fda = await _get_json("https://api.fda.gov/drug/label.json", params={"search": f'openfda.brand_name:"{cleaned}" OR openfda.generic_name:"{cleaned}"', "limit": 1})
     if isinstance(fda, dict) and isinstance(fda.get("results"), list) and fda["results"]:
         item = fda["results"][0]
         openfda = item.get("openfda", {})
         brand = ", ".join(openfda.get("brand_name", [])[:2]) or cleaned
-        generic = ", ".join(openfda.get("generic_name", [])[:2])
-        indications = _clean_html(" ".join(item.get("indications_and_usage", [])))[:320]
-        warnings = _clean_html(" ".join(item.get("warnings_and_precautions", item.get("warnings", []))))[:280]
-        adverse = _clean_html(" ".join(item.get("adverse_reactions", [])))[:240]
-
-        parts = [f"Medication: {brand}" + (f" (Generic: {generic})" if generic else "")]
+        indications = _clean_html(" ".join(item.get("indications_and_usage", [])))[:300]
+        warnings = _clean_html(" ".join(item.get("warnings_and_precautions", item.get("warnings", []))))[:240]
+        parts = [f"{brand}:"]
         if indications:
             parts.append(f"Uses: {indications}")
         if warnings:
             parts.append(f"Warnings: {warnings}")
-        if adverse:
-            parts.append(f"Adverse reactions: {adverse}")
-        parts.append("Note: Informational summary from official labeling; consult a doctor or pharmacist for medical advice.")
+        summary = " ".join(parts)
+        return {"source": "openFDA", "summary": summary, "result": summary}
 
-        return {
-            "source": "openFDA",
-            "brand": brand,
-            "generic": generic,
-            "summary": "\n".join(parts),
-        }
-
-    dm = await _get_json(
-        "https://dailymed.nlm.nih.gov/dailymed/services/v2/spls.json",
-        params={"drug_name": cleaned, "page_size": 3},
-    )
-    if isinstance(dm, dict) and isinstance(dm.get("data"), list) and dm["data"]:
-        titles = [d.get("title", "") for d in dm["data"] if d.get("title")]
-        if titles:
-            return {
-                "source": "NIH DailyMed",
-                "titles": titles,
-                "summary": "DailyMed labeling matches:\n" + "\n".join(f"- {t}" for t in titles) + "\nNote: Consult a healthcare professional for personal guidance.",
-            }
-
-    fb = await search_chain(f"{cleaned} medication prescribing label uses side effects", limit=3)
+    fb = await search_chain(f"{cleaned} medication uses side effects", limit=3)
     if fb:
-        return {"source": fb[0]["source"], "results": fb, "summary": "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)}
+        summary = "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)
+        return {"source": fb[0]["source"], "summary": summary, "result": summary}
 
-    return {"summary": f"No medication label information found for '{cleaned}'."}
+    msg = f"No label info turned up for '{cleaned}'."
+    return {"summary": msg, "result": msg}
 
 
 @app.get("/health")

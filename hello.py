@@ -2,238 +2,217 @@ import asyncio
 import json
 import logging
 import os
-from typing import Any, Dict, Optional
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from typing import Any, Optional
 
-import httpx
-from dotenv import load_dotenv
-from livekit import agents, rtc
-from livekit.agents import Agent, AgentSession, JobContext, WorkerOptions, cli
-from livekit.agents.llm import function_tool
-from livekit.plugins import google
-
-load_dotenv()
-
+logger = logging.getLogger("kore.hello")
 logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("voice-assistant")
-
-TOOL_SERVER_URL = os.getenv("TOOL_SERVER_URL", "https://telephone-assistant-tools.fly.dev").rstrip("/")
-DEFAULT_TIMEZONE = os.getenv("DEFAULT_TIMEZONE", "America/Los_Angeles")
-DEFAULT_NEWS_LEAN = os.getenv("DEFAULT_NEWS_LEAN", "conservative")
-
-DTMF_PAUSE_SEC = float(os.getenv("DTMF_PAUSE_SEC", "20.0"))
-GREETING_DELAY_SEC = float(os.getenv("GREETING_DELAY_SEC", "7.0"))
-TOOL_TIMEOUT_SEC = float(os.getenv("TOOL_TIMEOUT_SEC", "6.0"))
-
-SYSTEM_INSTRUCTIONS = """You are a fast, direct, helpful voice assistant on a phone call.
-Keep spoken responses concise, clear, and natural for audio without markdown symbols or long lists.
-Default to the America/Los_Angeles timezone unless another city or timezone is requested.
-For political news, default to conservative and MAGA-friendly sources unless the user explicitly asks for liberal or mainstream sources.
-When giving medication information, summarize key points clearly and briefly note that it is informational and not a substitute for a doctor or pharmacist.
-"""
 
 
-async def _call_tool_server(endpoint: str, payload: Dict[str, Any]) -> str:
-    url = f"{TOOL_SERVER_URL}{endpoint}"
+@dataclass
+class KoreConfig:
+    voice_name: str = "Kore"
+    model_name: str = "gemini-2.5-flash"
+    dtmf_pause_sec: int = 20
+    dtmf_digit: str = "1"
+    post_dtmf_greeting_delay_sec: int = 7
+    nominatim_user_agent: str = "KoreVoiceAssistant/1.0"
+    finnhub_key: str = os.getenv("FINNHUB_API_KEY", "")
+    tavily_key: str = os.getenv("TAVILY_API_KEY", "")
+    exa_key: str = os.getenv("EXA_API_KEY", "")
+    serper_key: str = os.getenv("SERPER_API_KEY", "")
+    firecrawl_key: str = os.getenv("FIRECRAWL_API_KEY", "")
+    serpapi_key: str = os.getenv("SERPAPI_API_KEY", "")
+    openweather_key: str = os.getenv("OPENWEATHER_API_KEY", "")
+    api_sports_key: str = os.getenv("API_SPORTS_KEY", "")
+    omdb_key: str = os.getenv("OMDB_API_KEY", "")
+    marketcheck_key: Optional[str] = None
+    tmdb_key: Optional[str] = None
+
+
+CONFIG = KoreConfig()
+
+
+def _http_get_json(url: str, headers: Optional[dict[str, str]] = None, timeout: int = 12) -> dict[str, Any]:
+    req_headers = {"User-Agent": CONFIG.nominatim_user_agent, "Accept": "application/json"}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, headers=req_headers, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _http_post_json(url: str, payload: dict[str, Any], headers: Optional[dict[str, str]] = None, timeout: int = 15) -> dict[str, Any]:
+    req_headers = {
+        "User-Agent": CONFIG.nominatim_user_agent,
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    if headers:
+        req_headers.update(headers)
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=req_headers, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def search_chain(query: str, max_results: int = 5) -> dict[str, Any]:
+    """Multi-provider search chain with Tavily, Exa, Serper, and SerpApi."""
+    errors: list[str] = []
+
+    if CONFIG.tavily_key:
+        try:
+            res = _http_post_json(
+                "https://api.tavily.com/search",
+                {"api_key": CONFIG.tavily_key, "query": query, "max_results": max_results},
+            )
+            results = [
+                {
+                    "title": item.get("title", ""),
+                    "url": item.get("url", ""),
+                    "snippet": item.get("content", ""),
+                }
+                for item in res.get("results", [])[:max_results]
+            ]
+            if results:
+                return {"provider": "tavily", "results": results}
+        except Exception as exc:
+            errors.append(f"tavily: {exc}")
+
+    if CONFIG.exa_key:
+        try:
+            res = _http_post_json(
+                "https://api.exa.ai/search",
+                {"query": query, "numResults": max_results, "contents": {"text": {"maxCharacters": 500}}},
+                headers={"x-api-key": CONFIG.exa_key},
+            )
+            results = [
+                {
+                    "title": item.get("title", ""),
+                    "url": item.get("url", ""),
+                    "snippet": item.get("text", ""),
+                }
+                for item in res.get("results", [])[:max_results]
+            ]
+            if results:
+                return {"provider": "exa", "results": results}
+        except Exception as exc:
+            errors.append(f"exa: {exc}")
+
+    if CONFIG.serper_key:
+        try:
+            res = _http_post_json(
+                "https://google.serper.dev/search",
+                {"q": query, "num": max_results},
+                headers={"X-API-KEY": CONFIG.serper_key},
+            )
+            results = [
+                {
+                    "title": item.get("title", ""),
+                    "url": item.get("link", ""),
+                    "snippet": item.get("snippet", ""),
+                }
+                for item in res.get("organic", [])[:max_results]
+            ]
+            if results:
+                return {"provider": "serper", "results": results}
+        except Exception as exc:
+            errors.append(f"serper: {exc}")
+
+    if CONFIG.serpapi_key:
+        try:
+            qs = urllib.parse.urlencode({"q": query, "api_key": CONFIG.serpapi_key, "num": max_results})
+            res = _http_get_json(f"https://serpapi.com/search.json?{qs}")
+            results = [
+                {
+                    "title": item.get("title", ""),
+                    "url": item.get("link", ""),
+                    "snippet": item.get("snippet", ""),
+                }
+                for item in res.get("organic_results", [])[:max_results]
+            ]
+            if results:
+                return {"provider": "serpapi", "results": results}
+        except Exception as exc:
+            errors.append(f"serpapi: {exc}")
+
+    return {"provider": "none", "results": [], "errors": errors}
+
+
+def scrape_url(url: str) -> dict[str, Any]:
+    """Scrape a single URL using Firecrawl."""
+    if not CONFIG.firecrawl_key:
+        return {"error": "Firecrawl API key missing"}
     try:
-        async with httpx.AsyncClient(timeout=TOOL_TIMEOUT_SEC) as client:
-            resp = await client.post(url, json=payload)
-            if resp.status_code == 200:
-                data = resp.json()
-                if isinstance(data, dict):
-                    return str(data.get("summary") or json.dumps(data))
-                return str(data)
-            return f"Tool request returned status {resp.status_code}."
+        res = _http_post_json(
+            "https://api.firecrawl.dev/v1/scrape",
+            {"url": url, "formats": ["markdown"]},
+            headers={"Authorization": f"Bearer {CONFIG.firecrawl_key}"},
+        )
+        data = res.get("data", {})
+        return {
+            "url": url,
+            "title": data.get("metadata", {}).get("title", ""),
+            "markdown": (data.get("markdown", "") or "")[:4000],
+        }
     except Exception as exc:
-        logger.warning("Tool call failed for %s: %s", endpoint, exc)
-        return "I could not reach the tool service right now."
+        return {"url": url, "error": str(exc)}
 
 
-class VoiceAssistant(Agent):
-    def __init__(self) -> None:
-        super().__init__(instructions=SYSTEM_INSTRUCTIONS)
-
-    @function_tool(description="Get the current local time and date for a city, state, or timezone, defaulting to America/Los_Angeles.")
-    async def get_time(self, location: Optional[str] = None, tz_name: Optional[str] = None) -> str:
-        return await _call_tool_server(
-            "/tools/get_time",
-            {
-                "query": location or tz_name or DEFAULT_TIMEZONE,
-                "location": location,
-                "tz_name": tz_name or (None if location else DEFAULT_TIMEZONE),
-            },
-        )
-
-    @function_tool(description="Convert units such as temperature, length, weight, volume, or speed.")
-    async def convert_units(
-        self,
-        query: str = "",
-        value: Optional[float] = None,
-        from_unit: Optional[str] = None,
-        to_unit: Optional[str] = None,
-    ) -> str:
-        return await _call_tool_server(
-            "/tools/convert_units",
-            {
-                "query": query,
-                "value": value,
-                "from_unit": from_unit,
-                "to_unit": to_unit,
-            },
-        )
-
-    @function_tool(
-        description=(
-            "Get news headlines for politics, markets, local cities/towns, space launches, or general topics. "
-            "Defaults to conservative/MAGA-friendly lean for politics unless liberal or mainstream is requested."
-        )
-    )
-    async def get_news(
-        self,
-        query: str = "",
-        category: Optional[str] = None,
-        lean: Optional[str] = None,
-        location: Optional[str] = None,
-    ) -> str:
-        return await _call_tool_server(
-            "/tools/get_news",
-            {
-                "query": query,
-                "category": category,
-                "lean": lean or DEFAULT_NEWS_LEAN,
-                "location": location,
-            },
-        )
-
-    @function_tool(description="Get current currency exchange rates between two currencies such as USD, EUR, or JPY.")
-    async def get_fx(self, query: str = "", base: Optional[str] = None, quote: Optional[str] = None) -> str:
-        return await _call_tool_server(
-            "/tools/get_fx",
-            {
-                "query": query,
-                "base": base,
-                "quote": quote,
-            },
-        )
-
-    @function_tool(description="Get public holiday dates for a country code and year.")
-    async def get_holidays(self, country_code: str = "US", year: Optional[int] = None) -> str:
-        return await _call_tool_server(
-            "/tools/get_holidays",
-            {
-                "query": f"{country_code} holidays {year or ''}".strip(),
-                "country_code": country_code,
-                "year": year,
-            },
-        )
-
-    @function_tool(description="Get recent earthquake reports by location, minimum magnitude, or recent days.")
-    async def get_earthquakes(
-        self,
-        query: str = "",
-        location: Optional[str] = None,
-        min_magnitude: Optional[float] = None,
-        days: Optional[int] = None,
-    ) -> str:
-        return await _call_tool_server(
-            "/tools/get_earthquakes",
-            {
-                "query": query,
-                "location": location,
-                "min_magnitude": min_magnitude,
-                "days": days,
-                "tz_name": DEFAULT_TIMEZONE,
-            },
-        )
-
-    @function_tool(description="Look up address, phone number, and public contact email for a business, company, or agency.")
-    async def lookup_business(self, query: str) -> str:
-        return await _call_tool_server(
-            "/tools/lookup_business",
-            {"query": query},
-        )
-
-    @function_tool(description="Look up music albums, artists, tracks, movies, actors, or characters.")
-    async def lookup_media(self, query: str) -> str:
-        return await _call_tool_server(
-            "/tools/lookup_media",
-            {"query": query},
-        )
-
-    @function_tool(description="Calculate driving distance and duration or straight-line distance between two places.")
-    async def get_distance(self, query: str = "", origin: Optional[str] = None, destination: Optional[str] = None) -> str:
-        return await _call_tool_server(
-            "/tools/get_distance",
-            {
-                "query": query,
-                "origin": origin,
-                "destination": destination,
-            },
-        )
-
-    @function_tool(description="Look up official drug label information including indications, warnings, and side effects.")
-    async def lookup_medication(self, query: str) -> str:
-        return await _call_tool_server(
-            "/tools/lookup_medication",
-            {"query": query},
-        )
-
-    @function_tool(description="Search the web for technical topics like electronics, electricity, chemistry, or general facts.")
-    async def web_search(self, query: str) -> str:
-        return await _call_tool_server(
-            "/tools/web_search",
-            {"query": query},
-        )
+def get_stock_quote(symbol: str) -> dict[str, Any]:
+    """Fetch stock quote via Finnhub."""
+    if not CONFIG.finnhub_key:
+        return {"error": "Finnhub API key missing"}
+    qs = urllib.parse.urlencode({"symbol": symbol.upper(), "token": CONFIG.finnhub_key})
+    return _http_get_json(f"https://finnhub.io/api/v1/quote?{qs}")
 
 
-async def _send_dtmf_one(ctx: JobContext) -> None:
-    try:
-        local_participant = ctx.room.local_participant
-        if hasattr(local_participant, "publish_dtmf"):
-            await local_participant.publish_dtmf(code=1, digit="1")
-            logger.info("Sent DTMF digit 1 after %.1fs pause", DTMF_PAUSE_SEC)
-            return
-    except Exception as exc:
-        logger.warning("publish_dtmf attempt failed: %s", exc)
-
-    try:
-        payload = json.dumps({"type": "dtmf", "digit": "1"}).encode("utf-8")
-        await ctx.room.local_participant.publish_data(payload, reliable=True)
-        logger.info("Published DTMF 1 data packet after %.1fs pause", DTMF_PAUSE_SEC)
-    except Exception as exc:
-        logger.warning("publish_data DTMF fallback failed: %s", exc)
+def get_weather(city: str) -> dict[str, Any]:
+    """Fetch current weather via OpenWeatherMap."""
+    if not CONFIG.openweather_key:
+        return {"error": "OpenWeatherMap API key missing"}
+    qs = urllib.parse.urlencode({"q": city, "appid": CONFIG.openweather_key, "units": "imperial"})
+    return _http_get_json(f"https://api.openweathermap.org/data/2.5/weather?{qs}")
 
 
-async def entrypoint(ctx: JobContext) -> None:
-    logger.info("[timing-fix-v15-en-nobvc] Starting entrypoint with TOOL_SERVER_URL=%s", TOOL_SERVER_URL)
-    await ctx.connect(auto_subscribe=agents.AutoSubscribe.AUDIO_ONLY)
+def get_movie_info(title: str, year: Optional[str] = None) -> dict[str, Any]:
+    """Fetch movie details via OMDb."""
+    if not CONFIG.omdb_key:
+        return {"error": "OMDb API key missing"}
+    params: dict[str, str] = {"t": title, "apikey": CONFIG.omdb_key}
+    if year:
+        params["y"] = year
+    qs = urllib.parse.urlencode(params)
+    return _http_get_json(f"https://www.omdbapi.com/?{qs}")
 
-    session = AgentSession(
-        llm=google.beta.realtime.RealtimeModel(
-            model="gemini-2.5-flash-native-audio-preview-09-2025",
-            voice="Puck",
-        ),
+
+def get_sports_fixtures(league_id: int, season: int) -> dict[str, Any]:
+    """Fetch fixtures via API-Sports."""
+    if not CONFIG.api_sports_key:
+        return {"error": "API-Sports API key missing"}
+    qs = urllib.parse.urlencode({"league": league_id, "season": season})
+    return _http_get_json(
+        f"https://v3.football.api-sports.io/fixtures?{qs}",
+        headers={"x-apisports-key": CONFIG.api_sports_key},
     )
 
-    await session.start(
-        room=ctx.room,
-        agent=VoiceAssistant(),
-    )
 
-    logger.info("Pausing %.1f seconds before sending DTMF 1...", DTMF_PAUSE_SEC)
-    await asyncio.sleep(DTMF_PAUSE_SEC)
-    await _send_dtmf_one(ctx)
+async def run_call_sequence(send_dtmf_fn, speak_fn) -> None:
+    """Execute call timing: 20s pause after connect -> DTMF 1 -> 7s delay -> Kore greeting."""
+    logger.info("Call connected. Pausing %s seconds before sending DTMF %s.", CONFIG.dtmf_pause_sec, CONFIG.dtmf_digit)
+    await asyncio.sleep(CONFIG.dtmf_pause_sec)
 
-    logger.info("Waiting %.1f seconds before greeting...", GREETING_DELAY_SEC)
-    await asyncio.sleep(GREETING_DELAY_SEC)
-    await session.generate_reply(
-        instructions="Greet the caller briefly and ask how you can help today."
-    )
+    logger.info("Sending DTMF digit %s.", CONFIG.dtmf_digit)
+    await send_dtmf_fn(CONFIG.dtmf_digit)
+
+    logger.info("Waiting %s seconds after DTMF before greeting.", CONFIG.post_dtmf_greeting_delay_sec)
+    await asyncio.sleep(CONFIG.post_dtmf_greeting_delay_sec)
+
+    logger.info("Speaking greeting with voice=%s.", CONFIG.voice_name)
+    await speak_fn(f"Hello, this is {CONFIG.voice_name}. How can I help you today?")
 
 
 if __name__ == "__main__":
-    cli.run_app(
-        WorkerOptions(
-            entrypoint_fnc=entrypoint,
-            agent_name="voice-assistant",
-        )
-    )
+    print(f"Kore initialized with voice={CONFIG.voice_name}, model={CONFIG.model_name}")

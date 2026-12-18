@@ -24,11 +24,15 @@ FINNHUB_API_KEY = os.getenv("FINNHUB_API_KEY", "").strip()
 TAVILY_API_KEY = os.getenv("TAVILY_API_KEY", "").strip()
 EXA_API_KEY = os.getenv("EXA_API_KEY", "").strip()
 SERPER_API_KEY = os.getenv("SERPER_API_KEY", "").strip()
+FIRECRAWL_API_KEY = os.getenv("FIRECRAWL_API_KEY", "").strip()
+SERPAPI_API_KEY = os.getenv("SERPAPI_API_KEY", "").strip()
+OPENWEATHER_API_KEY = os.getenv("OPENWEATHER_API_KEY", "").strip()
+API_SPORTS_KEY = os.getenv("API_SPORTS_KEY", "").strip()
 TMDB_API_KEY = os.getenv("TMDB_API_KEY", "").strip()
 OMDB_API_KEY = os.getenv("OMDB_API_KEY", "").strip()
 
 USER_AGENT = "ZeroCostVoiceAssistant/1.0 (contact@example.com)"
-TIMEOUT_SEC = 3.5
+TIMEOUT_SEC = 5.0
 
 
 def _verify_api_key(x_api_key: Optional[str]) -> None:
@@ -129,7 +133,12 @@ def _save_usage(data: Dict[str, Any]) -> None:
         pass
 
 
-async def _get_json(url: str, params: Optional[Dict[str, Any]] = None, headers: Optional[Dict[str, str]] = None, timeout: float = TIMEOUT_SEC) -> Optional[Any]:
+async def _get_json(
+    url: str,
+    params: Optional[Dict[str, Any]] = None,
+    headers: Optional[Dict[str, str]] = None,
+    timeout: float = TIMEOUT_SEC,
+) -> Optional[Any]:
     req_headers = {"User-Agent": USER_AGENT}
     if headers:
         req_headers.update(headers)
@@ -143,7 +152,12 @@ async def _get_json(url: str, params: Optional[Dict[str, Any]] = None, headers: 
     return None
 
 
-async def _post_json(url: str, payload: Dict[str, Any], headers: Optional[Dict[str, str]] = None, timeout: float = TIMEOUT_SEC) -> Optional[Any]:
+async def _post_json(
+    url: str,
+    payload: Dict[str, Any],
+    headers: Optional[Dict[str, str]] = None,
+    timeout: float = TIMEOUT_SEC,
+) -> Optional[Any]:
     req_headers = {"User-Agent": USER_AGENT}
     if headers:
         req_headers.update(headers)
@@ -157,7 +171,12 @@ async def _post_json(url: str, payload: Dict[str, Any], headers: Optional[Dict[s
     return None
 
 
-async def _get_text(url: str, params: Optional[Dict[str, Any]] = None, headers: Optional[Dict[str, str]] = None, timeout: float = TIMEOUT_SEC) -> Optional[str]:
+async def _get_text(
+    url: str,
+    params: Optional[Dict[str, Any]] = None,
+    headers: Optional[Dict[str, str]] = None,
+    timeout: float = TIMEOUT_SEC,
+) -> Optional[str]:
     req_headers = {"User-Agent": USER_AGENT}
     if headers:
         req_headers.update(headers)
@@ -204,12 +223,14 @@ def _parse_rss_items(xml_text: str, limit: int = 5) -> List[Dict[str, str]]:
                 elif ctag in ("pubdate", "published", "updated") and child.text:
                     pub_date = child.text.strip()
             if title:
-                items.append({
-                    "title": title,
-                    "summary": summary,
-                    "link": link,
-                    "published": pub_date,
-                })
+                items.append(
+                    {
+                        "title": title,
+                        "summary": summary,
+                        "link": link,
+                        "published": pub_date,
+                    }
+                )
             if len(items) >= limit:
                 break
     return items
@@ -219,7 +240,9 @@ def _parse_rss_items(xml_text: str, limit: int = 5) -> List[Dict[str, str]]:
 # 0. QUOTE, USAGE TRACKING & DEFERRED EMAIL/SMS ENDPOINTS
 # ==============================================================================
 @app.post("/tools/get_quote")
-async def get_quote(req: QuoteRequest, x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+async def get_quote(
+    req: QuoteRequest, x_api_key: Optional[str] = Header(default=None)
+) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
     sym = (req.symbol or "").strip().upper()
     if not sym:
@@ -278,7 +301,9 @@ async def get_quote(req: QuoteRequest, x_api_key: Optional[str] = Header(default
 
 
 @app.post("/tools/log_call")
-async def log_call(req: LogCallRequest, x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+async def log_call(
+    req: LogCallRequest, x_api_key: Optional[str] = Header(default=None)
+) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
     mins = max(0.0, float(req.minutes or 0.0))
     usage = _load_usage()
@@ -302,31 +327,41 @@ async def get_usage(x_api_key: Optional[str] = Header(default=None)) -> Dict[str
 
 
 @app.post("/tools/read_emails")
-async def read_emails(req: EmailReadRequest, x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+async def read_emails(
+    req: EmailReadRequest, x_api_key: Optional[str] = Header(default=None)
+) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
     return {"result": "Email isn't hooked up yet."}
 
 
 @app.post("/tools/send_email")
-async def send_email(req: EmailSendRequest, x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+async def send_email(
+    req: EmailSendRequest, x_api_key: Optional[str] = Header(default=None)
+) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
     return {"result": "Email isn't hooked up yet."}
 
 
 @app.post("/tools/trash_email")
-async def trash_email(req: EmailTrashRequest, x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+async def trash_email(
+    req: EmailTrashRequest, x_api_key: Optional[str] = Header(default=None)
+) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
     return {"result": "Email isn't hooked up yet."}
 
 
 @app.post("/tools/send_sms")
-async def send_sms(req: SmsSendRequest, x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+async def send_sms(
+    req: SmsSendRequest, x_api_key: Optional[str] = Header(default=None)
+) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
     return {"result": "Texts aren't hooked up yet."}
 
 
 @app.post("/tools/read_sms")
-async def read_sms(req: SmsReadRequest, x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+async def read_sms(
+    req: SmsReadRequest, x_api_key: Optional[str] = Header(default=None)
+) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
     return {"result": "Texts aren't hooked up yet."}
 
@@ -390,12 +425,18 @@ def resolve_timezone(location_or_tz: Optional[str]) -> Tuple[str, ZoneInfo]:
 
 
 @app.post("/tools/get_time")
-async def get_time(req: QueryRequest, x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+async def get_time(
+    req: QueryRequest, x_api_key: Optional[str] = Header(default=None)
+) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
     target = req.tz_name or req.location or req.query
     tz_id, tz = resolve_timezone(target)
     now = datetime.now(tz)
-    summary = f"It is {now.strftime('%I:%M %p')} on {now.strftime('%A, %B %d, %Y')} in California." if tz_id == "America/Los_Angeles" else f"It is {now.strftime('%I:%M %p')} on {now.strftime('%A, %B %d, %Y')} ({tz_id})."
+    summary = (
+        f"It is {now.strftime('%I:%M %p')} on {now.strftime('%A, %B %d, %Y')} in California."
+        if tz_id == "America/Los_Angeles"
+        else f"It is {now.strftime('%I:%M %p')} on {now.strftime('%A, %B %d, %Y')} ({tz_id})."
+    )
     return {
         "timezone": tz_id,
         "date": now.strftime("%A, %B %d, %Y"),
@@ -475,7 +516,9 @@ def _convert_units(val: float, u_from: str, u_to: str) -> Optional[float]:
 
 
 @app.post("/tools/convert_units")
-async def convert_units(req: QueryRequest, x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+async def convert_units(
+    req: QueryRequest, x_api_key: Optional[str] = Header(default=None)
+) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
     val = req.value
     u_from = req.from_unit
@@ -510,7 +553,7 @@ async def convert_units(req: QueryRequest, x_api_key: Optional[str] = Header(def
 
 
 # ==============================================================================
-# 3. WEB SEARCH FALLBACK CHAIN (TAVILY -> EXA -> SERPER -> DUCKDUCKGO -> WIKI)
+# 3. WEB SEARCH FALLBACK CHAIN (TAVILY -> EXA -> SERPER -> SERPAPI -> DDG -> WIKI)
 # ==============================================================================
 async def search_chain(query: str, limit: int = 5) -> List[Dict[str, str]]:
     if TAVILY_API_KEY:
@@ -563,24 +606,44 @@ async def search_chain(query: str, limit: int = 5) -> List[Dict[str, str]]:
                 for r in data["organic"][:limit]
             ]
 
+    if SERPAPI_API_KEY:
+        data = await _get_json(
+            "https://serpapi.com/search.json",
+            params={"q": query, "num": limit, "api_key": SERPAPI_API_KEY},
+        )
+        if isinstance(data, dict) and isinstance(data.get("organic_results"), list) and data["organic_results"]:
+            return [
+                {
+                    "title": r.get("title", ""),
+                    "snippet": _clean_html(r.get("snippet", ""))[:280],
+                    "url": r.get("link", ""),
+                    "source": "serpapi",
+                }
+                for r in data["organic_results"][:limit]
+            ]
+
     ddg = await _get_json("https://api.duckduckgo.com/", params={"q": query, "format": "json", "no_html": "1"})
     if ddg:
         out: List[Dict[str, str]] = []
         if ddg.get("AbstractText"):
-            out.append({
-                "title": ddg.get("Heading") or query,
-                "snippet": _clean_html(ddg["AbstractText"])[:280],
-                "url": ddg.get("AbstractURL", ""),
-                "source": "duckduckgo",
-            })
+            out.append(
+                {
+                    "title": ddg.get("Heading") or query,
+                    "snippet": _clean_html(ddg["AbstractText"])[:280],
+                    "url": ddg.get("AbstractURL", ""),
+                    "source": "duckduckgo",
+                }
+            )
         for topic in ddg.get("RelatedTopics", [])[:limit]:
             if isinstance(topic, dict) and topic.get("Text"):
-                out.append({
-                    "title": topic.get("Text", "")[:80],
-                    "snippet": _clean_html(topic.get("Text", ""))[:280],
-                    "url": topic.get("FirstURL", ""),
-                    "source": "duckduckgo",
-                })
+                out.append(
+                    {
+                        "title": topic.get("Text", "")[:80],
+                        "snippet": _clean_html(topic.get("Text", ""))[:280],
+                        "url": topic.get("FirstURL", ""),
+                        "source": "duckduckgo",
+                    }
+                )
         if out:
             return out[:limit]
 
@@ -603,7 +666,9 @@ async def search_chain(query: str, limit: int = 5) -> List[Dict[str, str]]:
 
 
 @app.post("/tools/web_search")
-async def web_search(req: QueryRequest, x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+async def web_search(
+    req: QueryRequest, x_api_key: Optional[str] = Header(default=None)
+) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
     results = await search_chain(req.query)
     if not results:
@@ -654,7 +719,9 @@ SPACE_NEWS_FEEDS = [
 ]
 
 
-async def _fetch_feed_chain(feeds: List[Tuple[str, str]], limit: int = 5) -> Tuple[str, List[Dict[str, str]]]:
+async def _fetch_feed_chain(
+    feeds: List[Tuple[str, str]], limit: int = 5
+) -> Tuple[str, List[Dict[str, str]]]:
     for name, url in feeds:
         xml_text = await _get_text(url)
         if xml_text:
@@ -665,7 +732,9 @@ async def _fetch_feed_chain(feeds: List[Tuple[str, str]], limit: int = 5) -> Tup
 
 
 @app.post("/tools/get_news")
-async def get_news(req: QueryRequest, x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+async def get_news(
+    req: QueryRequest, x_api_key: Optional[str] = Header(default=None)
+) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
     q = (req.query or "").strip()
     cat = (req.category or "").strip().lower()
@@ -805,7 +874,9 @@ def _detect_pair(query: str, base: Optional[str], quote: Optional[str]) -> Tuple
 
 
 @app.post("/tools/get_fx")
-async def get_fx(req: QueryRequest, x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+async def get_fx(
+    req: QueryRequest, x_api_key: Optional[str] = Header(default=None)
+) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
     base_code, quote_code = _detect_pair(req.query, req.base, req.quote)
     if base_code == quote_code:
@@ -840,7 +911,9 @@ async def get_fx(req: QueryRequest, x_api_key: Optional[str] = Header(default=No
 # 6. HOLIDAY CALENDAR DATES (NAGER.DATE v4)
 # ==============================================================================
 @app.post("/tools/get_holidays")
-async def get_holidays(req: QueryRequest, x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+async def get_holidays(
+    req: QueryRequest, x_api_key: Optional[str] = Header(default=None)
+) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
     country = (req.country_code or "US").strip().upper()
     year = req.year or _now_local().year
@@ -857,7 +930,9 @@ async def get_holidays(req: QueryRequest, x_api_key: Optional[str] = Header(defa
 # 7. EARTHQUAKES (USGS FDSN GEOJSON + WEB SEARCH FALLBACK)
 # ==============================================================================
 @app.post("/tools/get_earthquakes")
-async def get_earthquakes(req: QueryRequest, x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+async def get_earthquakes(
+    req: QueryRequest, x_api_key: Optional[str] = Header(default=None)
+) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
     days = req.days if req.days and req.days > 0 else 7
     min_mag = req.min_magnitude if req.min_magnitude is not None else 2.5
@@ -881,12 +956,14 @@ async def get_earthquakes(req: QueryRequest, x_api_key: Optional[str] = Header(d
         for feat in geo["features"][:6]:
             props = feat.get("properties", {})
             geom = feat.get("geometry", {}).get("coordinates", [None, None, None])
-            quakes.append({
-                "magnitude": props.get("mag"),
-                "place": props.get("place", "Unknown location"),
-                "time": _format_ts(props.get("time"), req.tz_name or "America/Los_Angeles"),
-                "depth_km": geom[2] if len(geom) >= 3 else None,
-            })
+            quakes.append(
+                {
+                    "magnitude": props.get("mag"),
+                    "place": props.get("place", "Unknown location"),
+                    "time": _format_ts(props.get("time"), req.tz_name or "America/Los_Angeles"),
+                    "depth_km": geom[2] if len(geom) >= 3 else None,
+                }
+            )
         summary = "Recent earthquakes:\n" + "\n".join(f"- M{q['magnitude']} — {q['place']} ({q['time']})" for q in quakes)
         return {"source": "USGS", "earthquakes": quakes, "summary": summary, "result": summary}
 
@@ -906,7 +983,9 @@ EMAIL_REGEX = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
 
 
 @app.post("/tools/lookup_business")
-async def lookup_business(req: QueryRequest, x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+async def lookup_business(
+    req: QueryRequest, x_api_key: Optional[str] = Header(default=None)
+) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
     target = (req.query or "").strip()
     if not target:
@@ -959,7 +1038,9 @@ async def lookup_business(req: QueryRequest, x_api_key: Optional[str] = Header(d
 # 9. MUSIC & MOVIES
 # ==============================================================================
 @app.post("/tools/lookup_media")
-async def lookup_media(req: QueryRequest, x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+async def lookup_media(
+    req: QueryRequest, x_api_key: Optional[str] = Header(default=None)
+) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
     q = (req.query or "").strip()
     if not q:
@@ -987,6 +1068,13 @@ async def lookup_media(req: QueryRequest, x_api_key: Optional[str] = Header(defa
             m0 = tmdb["results"][0]
             summary = f"{m0.get('title')} ({m0.get('release_date', '')[:4]}): {m0.get('overview', '')}"
             return {"source": "TMDB", "summary": summary, "result": summary}
+
+    if is_movie and OMDB_API_KEY:
+        cleaned_q = re.sub(r"\b(movie|film|who is the actress in|who played|character)\b", "", q, flags=re.I).strip() or q
+        omdb = await _get_json("https://www.omdbapi.com/", params={"apikey": OMDB_API_KEY, "t": cleaned_q})
+        if isinstance(omdb, dict) and omdb.get("Response") == "True":
+            summary = f"{omdb.get('Title')} ({omdb.get('Year')}): {omdb.get('Plot', '')}"
+            return {"source": "OMDb", "summary": summary, "result": summary}
 
     fb = await search_chain(q, limit=4)
     if fb:
@@ -1021,7 +1109,9 @@ async def _geocode_city(place: str) -> Optional[Tuple[float, float, str]]:
 
 
 @app.post("/tools/get_distance")
-async def get_distance(req: QueryRequest, x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+async def get_distance(
+    req: QueryRequest, x_api_key: Optional[str] = Header(default=None)
+) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
     origin = (req.origin or "").strip()
     dest = (req.destination or "").strip()
@@ -1064,7 +1154,9 @@ async def get_distance(req: QueryRequest, x_api_key: Optional[str] = Header(defa
 # 11. MEDICATIONS
 # ==============================================================================
 @app.post("/tools/lookup_medication")
-async def lookup_medication(req: QueryRequest, x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+async def lookup_medication(
+    req: QueryRequest, x_api_key: Optional[str] = Header(default=None)
+) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
     drug = (req.query or "").strip()
     if not drug:
@@ -1072,7 +1164,10 @@ async def lookup_medication(req: QueryRequest, x_api_key: Optional[str] = Header
         return {"summary": msg, "result": msg}
 
     cleaned = re.sub(r"\b(medication|drug|medicine|pill|side effects|dosage|uses|for|what is)\b", "", drug, flags=re.I).strip() or drug
-    fda = await _get_json("https://api.fda.gov/drug/label.json", params={"search": f'openfda.brand_name:"{cleaned}" OR openfda.generic_name:"{cleaned}"', "limit": 1})
+    fda = await _get_json(
+        "https://api.fda.gov/drug/label.json",
+        params={"search": f'openfda.brand_name:"{cleaned}" OR openfda.generic_name:"{cleaned}"', "limit": 1},
+    )
     if isinstance(fda, dict) and isinstance(fda.get("results"), list) and fda["results"]:
         item = fda["results"][0]
         openfda = item.get("openfda", {})
@@ -1097,11 +1192,31 @@ async def lookup_medication(req: QueryRequest, x_api_key: Optional[str] = Header
 
 
 @app.get("/health")
-async def health() -> Dict[str, str]:
-    return {"status": "ok", "default_timezone": DEFAULT_TZ_NAME}
+async def health() -> Dict[str, Any]:
+    return {
+        "status": "ok",
+        "default_timezone": DEFAULT_TZ_NAME,
+        "routes": [
+            "/tools/get_quote",
+            "/tools/log_call",
+            "/tools/get_usage",
+            "/tools/get_time",
+            "/tools/convert_units",
+            "/tools/web_search",
+            "/tools/get_news",
+            "/tools/get_fx",
+            "/tools/get_holidays",
+            "/tools/get_earthquakes",
+            "/tools/lookup_business",
+            "/tools/lookup_media",
+            "/tools/get_distance",
+            "/tools/lookup_medication",
+        ],
+    }
 
 
 if __name__ == "__main__":
     import uvicorn
+
     port = int(os.getenv("PORT", "8000"))
     uvicorn.run(app, host="0.0.0.0", port=port)

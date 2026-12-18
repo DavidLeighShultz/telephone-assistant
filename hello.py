@@ -174,7 +174,12 @@ async def _send_dtmf_once(ctx: JobContext) -> None:
         if not sip_identity:
             return
         async with api.LiveKitAPI(lk_url, lk_key, lk_secret) as lkapi:
-            await lkapi.sip.send_dtmf(
+            sip_service = getattr(lkapi, "sip", None)
+            send_dtmf = getattr(sip_service, "send_dtmf", None) if sip_service else None
+            if not callable(send_dtmf):
+                logger.info("Skipping programmatic DTMF: SipService has no send_dtmf in this SDK.")
+                return
+            await send_dtmf(
                 api.SendDTMFRequest(
                     room_name=room.name,
                     participant_identity=sip_identity,

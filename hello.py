@@ -3,6 +3,7 @@ import logging
 import os
 import time
 from datetime import datetime
+from typing import Optional
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -32,6 +33,18 @@ DTMF_DIGIT = (os.getenv("DTMF_DIGIT", "1").strip()[:1] or "1")
 POST_DTMF_PAUSE_SEC = float(os.getenv("POST_DTMF_PAUSE_SEC", "7.0"))
 LA_TZ = ZoneInfo("America/Los_Angeles")
 
+_http_client: Optional[httpx.AsyncClient] = None
+
+
+def _get_http_client() -> httpx.AsyncClient:
+    global _http_client
+    if _http_client is None or _http_client.is_closed:
+        _http_client = httpx.AsyncClient(
+            timeout=8.0,
+            limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
+        )
+    return _http_client
+
 
 def _build_system_instructions() -> str:
     now_la = datetime.now(LA_TZ).strftime("%A, %B %d, %Y at %I:%M %p %Z")
@@ -44,8 +57,11 @@ Style rules:
 - Never say the words "web search" or mention internal tools, APIs, servers, or endpoints.
 - Keep answers short and easy to hear on a phone line.
 - For live prices like Bitcoin or stocks, always call get_quote first.
+- For prices of cars, groceries, electronics, or consumer items, call get_price.
 - For current time or dates, use get_time or the California time above.
-- For recent headlines, call get_news. For general lookups, call web_lookup.
+- For recent headlines, call get_news. When asked to read a full story or article, call read_article.
+- For daily game or league scores, call get_sports_scores.
+- For general lookups, call web_lookup.
 - For call usage totals, call get_usage.
 - For email or texts, say they aren't hooked up yet.
 """
@@ -59,13 +75,13 @@ async def _post_tool(path: str, payload: dict) -> str:
     if TOOL_API_KEY:
         headers["x-api-key"] = TOOL_API_KEY
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.post(url, json=payload, headers=headers)
-            resp.raise_for_status()
-            data = resp.json()
-            if isinstance(data, dict):
-                return str(data.get("result") or data.get("summary") or data)
-            return str(data)
+        client = _get_http_client()
+        resp = await client.post(url, json=payload, headers=headers)
+        resp.raise_for_status()
+        data = resp.json()
+        if isinstance(data, dict):
+            return str(data.get("result") or data.get("summary") or data)
+        return str(data)
     except Exception as exc:
         logger.warning("Tool call to %s failed: %s", path, exc)
         return "Couldn't pull that info right now."
@@ -84,6 +100,11 @@ class KorePhoneAgent(Agent):
         return await _post_tool("/tools/get_quote", {"symbol": normalized})
 
     @function_tool
+    async def get_price(self, context: RunContext, query: str) -> str:
+        """Look up pricing for automobiles, groceries, electronics, or consumer products."""
+        return await _post_tool("/tools/get_price", {"query": query})
+
+    @function_tool
     async def get_time(self, context: RunContext, location: str = "America/Los_Angeles") -> str:
         """Get the current local date and time in California or another location."""
         return await _post_tool("/tools/get_time", {"location": location, "tz_name": "America/Los_Angeles"})
@@ -97,6 +118,16 @@ class KorePhoneAgent(Agent):
     async def get_news(self, context: RunContext, query: str = "", category: str = "") -> str:
         """Get recent news headlines."""
         return await _post_tool("/tools/get_news", {"query": query, "category": category})
+
+    @function_tool
+    async def read_article(self, context: RunContext, query: str = "", url: str = "") -> str:
+        """Fetch and read the full text of a news story or article by URL or headline."""
+        return await _post_tool("/tools/read_article", {"query": query, "url": url})
+
+    @function_tool
+    async def get_sports_scores(self, context: RunContext, league: str = "nfl", query: str = "") -> str:
+        """Get today's live or final sports scores for a league such as NFL, NBA, MLB, NHL, or MLS."""
+        return await _post_tool("/tools/get_sports_scores", {"league": league, "query": query or league})
 
     @function_tool
     async def get_fx(self, context: RunContext, query: str = "", base: str = "USD", quote: str = "EUR") -> str:
@@ -125,7 +156,7 @@ class KorePhoneAgent(Agent):
 
     @function_tool
     async def get_distance(self, context: RunContext, origin: str, destination: str) -> str:
-        """Get driving distance and travel time between two places."""
+        """Get flight time, straight-line distance, and driving distance between two places."""
         return await _post_tool(
             "/tools/get_distance",
             {"query": f"{origin} to {destination}", "origin": origin, "destination": destination},
@@ -240,6 +271,8 @@ async def entrypoint(ctx: JobContext) -> None:
         logged = True
         elapsed_min = max(0.0, (time.monotonic() - start_ts) / 60.0)
         await _post_tool("/tools/log_call", {"minutes": round(elapsed_min, 4)})
+        if _http_client is not None and not _http_client.is_closed:
+            await _http_client.aclose()
 
     ctx.add_shutdown_callback(_log_usage)
 

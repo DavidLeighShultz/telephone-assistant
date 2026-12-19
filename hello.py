@@ -82,6 +82,13 @@ async def _post_tool(path: str, payload: dict) -> str:
         if isinstance(data, dict):
             return str(data.get("result") or data.get("summary") or data)
         return str(data)
+    except httpx.TimeoutException as exc:
+        logger.warning("Tool call to %s timed out: %s", path, exc)
+        return "Couldn't pull that info right now."
+    except httpx.HTTPStatusError as exc:
+        status_code = exc.response.status_code if exc.response is not None else "unknown"
+        logger.warning("Tool call to %s returned HTTP %s: %s", path, status_code, exc)
+        return "Couldn't pull that info right now."
     except Exception as exc:
         logger.warning("Tool call to %s failed: %s", path, exc)
         return "Couldn't pull that info right now."

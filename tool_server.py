@@ -31,7 +31,15 @@ API_SPORTS_KEY = os.getenv("API_SPORTS_KEY", "").strip()
 TMDB_API_KEY = os.getenv("TMDB_API_KEY", "").strip()
 OMDB_API_KEY = os.getenv("OMDB_API_KEY", "").strip()
 
-USER_AGENT = "ZeroCostVoiceAssistant/2.0 (contact@example.com)"
+USER_AGENT = "ZeroCostVoiceAssistant/2.1 (contact@example.com)"
+BROWSER_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
 TIMEOUT_SEC = 3.0
 ARTICLE_TIMEOUT_SEC = 6.0
 
@@ -58,13 +66,16 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Multi-Tool Voice Server", lifespan=lifespan)
 
 
-def _get_client() -> httpx.AsyncClient:
-    if _http_client is not None:
-        return _http_client
-    return httpx.AsyncClient(
-        timeout=TIMEOUT_SEC,
-        follow_redirects=True,
-        headers={"User-Agent": USER_AGENT},
+def _get_client() -> Tuple[httpx.AsyncClient, bool]:
+    if _http_client is not None and not _http_client.is_closed:
+        return _http_client, False
+    return (
+        httpx.AsyncClient(
+            timeout=TIMEOUT_SEC,
+            follow_redirects=True,
+            headers={"User-Agent": USER_AGENT},
+        ),
+        True,
     )
 
 
@@ -177,8 +188,7 @@ async def _get_json(
     req_headers = {"User-Agent": USER_AGENT}
     if headers:
         req_headers.update(headers)
-    client = _get_client()
-    owns = client is not _http_client
+    client, owns = _get_client()
     try:
         resp = await client.get(url, params=params, headers=req_headers, timeout=timeout)
         if resp.status_code == 200:
@@ -200,8 +210,7 @@ async def _post_json(
     req_headers = {"User-Agent": USER_AGENT}
     if headers:
         req_headers.update(headers)
-    client = _get_client()
-    owns = client is not _http_client
+    client, owns = _get_client()
     try:
         resp = await client.post(url, json=payload, headers=req_headers, timeout=timeout)
         if resp.status_code == 200:
@@ -223,8 +232,7 @@ async def _get_text(
     req_headers = {"User-Agent": USER_AGENT}
     if headers:
         req_headers.update(headers)
-    client = _get_client()
-    owns = client is not _http_client
+    client, owns = _get_client()
     try:
         resp = await client.get(url, params=params, headers=req_headers, timeout=timeout)
         if resp.status_code == 200:
@@ -782,8 +790,48 @@ async def web_search(
 
 
 # ==============================================================================
-# 4. FULL ARTICLE READER (/tools/read_article)
+# 4. FULL ARTICLE READER (/tools/read_article) — TIERED FALLBACK
 # ==============================================================================
+OPEN_ACCESS_DOMAINS = (
+    "npr.org",
+    "bbc.com",
+    "bbc.co.uk",
+    "cnbc.com",
+    "marketwatch.com",
+    "federalreserve.gov",
+    "theguardian.com",
+    "axios.com",
+    "politico.com",
+    "propublica.org",
+    "foxnews.com",
+)
+
+
+def _is_likely_paywall_or_thin(text: str) -> bool:
+    if not text or len(text.strip()) < 160:
+        return True
+    low = text.lower()
+    block_markers = (
+        "subscribe to continue reading",
+        "sign in to read",
+        "enable javascript",
+        "access denied",
+        "captcha",
+        "cookie consent",
+    )
+    return any(m in low for m in block_markers) and len(text) < 500
+
+
+async def _fetch_jina_reader(url: str) -> str:
+    jina_url = f"https://r.jina.ai/{url}"
+    md = await _get_text(jina_url, headers={"Accept": "text/plain"}, timeout=ARTICLE_TIMEOUT_SEC)
+    if not md:
+        return ""
+    cleaned = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", md)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:3500].strip()
+
+
 @app.post("/tools/read_article")
 async def read_article(
     req: QueryRequest, x_api_key: Optional[str] = Header(default=None)
@@ -796,14 +844,20 @@ async def read_article(
         if query.startswith("http://") or query.startswith("https://"):
             target_url = query
         else:
-            hits = await search_chain(query, limit=3)
-            if hits and hits[0].get("url"):
+            hits = await search_chain(query, limit=4)
+            for h in hits:
+                u = (h.get("url") or "").strip()
+                if u and any(d in u.lower() for d in OPEN_ACCESS_DOMAINS):
+                    target_url = u
+                    break
+            if not target_url and hits and hits[0].get("url"):
                 target_url = hits[0]["url"]
 
     if not target_url:
         msg = "I need the article URL or headline to read the full story."
         return {"summary": msg, "result": msg}
 
+    # Tier 1: Firecrawl (if configured) + Direct browser-header HTML fetch
     if FIRECRAWL_API_KEY:
         fc = await _post_json(
             "https://api.firecrawl.dev/v1/scrape",
@@ -813,41 +867,73 @@ async def read_article(
         )
         if isinstance(fc, dict):
             md = ((fc.get("data") or {}).get("markdown") or "").strip()
-            if md:
-                cleaned = re.sub(r"\s+", " ", md)[:3500].strip()
+            cleaned = re.sub(r"\s+", " ", md)[:3500].strip()
+            if not _is_likely_paywall_or_thin(cleaned):
                 return {"url": target_url, "source": "firecrawl", "content": cleaned, "result": cleaned}
 
-    html = await _get_text(target_url, timeout=ARTICLE_TIMEOUT_SEC)
+    html = await _get_text(target_url, headers=BROWSER_HEADERS, timeout=ARTICLE_TIMEOUT_SEC)
     if html:
         extracted = _extract_article_text(html, max_chars=3500)
-        if len(extracted) >= 120:
+        if not _is_likely_paywall_or_thin(extracted):
             return {"url": target_url, "source": "direct_html", "content": extracted, "result": extracted}
+
+    # Tier 2: Jina Reader fallback
+    jina_text = await _fetch_jina_reader(target_url)
+    if not _is_likely_paywall_or_thin(jina_text):
+        return {"url": target_url, "source": "jina_reader", "content": jina_text, "result": jina_text}
+
+    # Tier 3: Search open-access news feeds for the same headline/query
+    headline_q = query or target_url.split("/")[-1].replace("-", " ")
+    site_filter = " OR ".join(f"site:{d}" for d in ("npr.org", "bbc.com", "cnbc.com", "axios.com", "politico.com", "theguardian.com"))
+    gn_url = f"https://news.google.com/rss/search?q={quote_plus(f'{headline_q} ({site_filter})')}&hl=en-US&gl=US&ceid=US:en"
+    xml_text = await _get_text(gn_url, timeout=ARTICLE_TIMEOUT_SEC)
+    alt_items = _parse_rss_items(xml_text or "", limit=3)
+    for item in alt_items:
+        alt_url = (item.get("link") or "").strip()
+        if not alt_url:
+            continue
+        alt_html = await _get_text(alt_url, headers=BROWSER_HEADERS, timeout=ARTICLE_TIMEOUT_SEC)
+        alt_text = _extract_article_text(alt_html or "", max_chars=3500)
+        if _is_likely_paywall_or_thin(alt_text):
+            alt_text = await _fetch_jina_reader(alt_url)
+        if not _is_likely_paywall_or_thin(alt_text):
+            return {
+                "url": alt_url,
+                "original_url": target_url,
+                "source": "open_access_fallback",
+                "title": item.get("title", ""),
+                "content": alt_text,
+                "result": alt_text,
+            }
 
     msg = "That article is blocked or behind a paywall, so I couldn't pull the full text right now."
     return {"url": target_url, "source": "blocked", "content": "", "result": msg}
 
 
 # ==============================================================================
-# 5. NEWS CHAIN
+# 5. NEWS CHAIN (MARKETS, FINANCIAL, POLITICS & GENERAL)
 # ==============================================================================
-CONSERVATIVE_MAGA_FEEDS = [
-    ("Fox News Politics", "https://moxie.foxnews.com/google-publisher/politics.xml"),
-    ("The Daily Wire", "https://www.dailywire.com/feeds/rss.xml"),
-    ("Washington Examiner", "https://www.washingtonexaminer.com/feed/"),
-    ("New York Post", "https://nypost.com/feed/"),
-    ("National Review", "https://www.nationalreview.com/feed/"),
-]
-
-MAINSTREAM_POLITICS_FEEDS = [
-    ("NPR Politics", "https://feeds.npr.org/1014/rss.xml"),
-    ("Politico", "https://www.politico.com/rss/politicopicks.xml"),
-    ("The Hill", "https://thehill.com/news/feed"),
-]
-
 MARKET_NEWS_FEEDS = [
-    ("MarketWatch Top Stories", "https://feeds.marketwatch.com/marketwatch/topstories"),
-    ("CNBC", "https://www.cnbc.com/id/100003114/device/rss/rss.html"),
-    ("Seeking Alpha", "https://seekingalpha.com/market_currents.xml"),
+    ("CNBC Top News", "https://www.cnbc.com/id/100003114/device/rss/rss.html"),
+    ("BBC Business", "https://feeds.bbci.co.uk/news/business/rss.xml"),
+    ("MarketWatch Top Stories", "https://feeds.content.dowjones.io/public/rss/mw_topstories"),
+    ("Federal Reserve Press", "https://www.federalreserve.gov/feeds/press_all.xml"),
+]
+
+POLITICS_NEWS_FEEDS = [
+    ("NPR Politics", "https://feeds.npr.org/1014/rss.xml"),
+    ("The Guardian US Politics", "https://www.theguardian.com/us-news/us-politics/rss"),
+    ("Axios", "https://api.axios.com/feed/"),
+    ("POLITICO", "https://rss.politico.com/politics-news.xml"),
+    ("ProPublica", "https://www.propublica.org/feeds/propublica/main"),
+    ("Fox News Politics", "https://moxie.foxnews.com/google-publisher/politics.xml"),
+]
+
+GENERAL_NEWS_FEEDS = [
+    ("NPR News", "https://feeds.npr.org/1001/rss.xml"),
+    ("The Guardian World", "https://www.theguardian.com/world/rss"),
+    ("BBC News", "https://feeds.bbci.co.uk/news/rss.xml"),
+    ("Axios", "https://api.axios.com/feed/"),
 ]
 
 SPACE_NEWS_FEEDS = [
@@ -856,18 +942,24 @@ SPACE_NEWS_FEEDS = [
 ]
 
 
-async def _fetch_feed_parallel(
-    feeds: List[Tuple[str, str]], limit: int = 5
+async def _fetch_feeds_merged(
+    feeds: List[Tuple[str, str]], per_feed: int = 2, total_limit: int = 6
 ) -> Tuple[str, List[Dict[str, str]]]:
     async def _one(name: str, url: str) -> Tuple[str, List[Dict[str, str]]]:
         xml_text = await _get_text(url)
-        return name, _parse_rss_items(xml_text or "", limit=limit)
+        items = _parse_rss_items(xml_text or "", limit=per_feed)
+        for it in items:
+            it["source"] = name
+        return name, items
 
     results = await asyncio.gather(*[_one(n, u) for n, u in feeds], return_exceptions=True)
+    merged: List[Dict[str, str]] = []
+    sources: List[str] = []
     for res in results:
         if isinstance(res, tuple) and res[1]:
-            return res
-    return "", []
+            sources.append(res[0])
+            merged.extend(res[1])
+    return ", ".join(sources[:3]), merged[:total_limit]
 
 
 @app.post("/tools/get_news")
@@ -877,21 +969,43 @@ async def get_news(
     _verify_api_key(x_api_key)
     q = (req.query or "").strip()
     cat = (req.category or "").strip().lower()
-    lean = (req.lean or "conservative").strip().lower()
     loc = (req.location or "").strip()
 
     if not cat:
         ql = q.lower()
         if any(k in ql for k in ("spacex", "starship", "nasa", "rocket", "launch", "orbit", "space")):
             cat = "space"
-        elif any(k in ql for k in ("stock", "market", "wall street", "nasdaq", "dow", "s&p", "earnings", "fed", "inflation")):
+        elif any(
+            k in ql
+            for k in (
+                "stock", "market", "wall street", "nasdaq", "dow", "s&p",
+                "earnings", "fed", "inflation", "treasury", "yield", "bond", "finance",
+            )
+        ):
             cat = "markets"
         elif loc or any(k in ql for k in ("salina", "lykens", "local news", "city council", "mayor")):
             cat = "local"
-        elif any(k in ql for k in ("trump", "biden", "congress", "senate", "house", "election", "democrat", "republican", "gop", "maga", "white house", "politics")):
+        elif any(
+            k in ql
+            for k in (
+                "trump", "biden", "congress", "senate", "house", "election",
+                "democrat", "republican", "gop", "maga", "white house", "politics", "supreme court",
+            )
+        ):
             cat = "politics"
         else:
             cat = "general"
+
+    # Per-ticker Yahoo Finance RSS when asking about a specific stock/ticker
+    ticker_match = re.fullmatch(r"[A-Za-z]{1,5}(?:-[A-Za-z]{2,4})?", q)
+    if cat == "markets" and ticker_match:
+        sym = q.upper()
+        yf_url = f"https://feeds.finance.yahoo.com/rss/2.0/headline?s={quote_plus(sym)}&region=US&lang=en-US"
+        xml_text = await _get_text(yf_url)
+        yf_items = _parse_rss_items(xml_text or "", limit=5)
+        if yf_items:
+            summary = "\n".join(f"- {i['title']} ({i['link']})" for i in yf_items)
+            return {"category": "markets", "source": f"Yahoo Finance ({sym})", "items": yf_items, "summary": summary, "result": summary}
 
     if cat == "markets" and FINNHUB_API_KEY:
         fin_news = await _get_json(
@@ -914,13 +1028,13 @@ async def get_news(
                 return {"category": "markets", "source": "Finnhub", "items": items, "summary": summary, "result": summary}
 
     if cat == "markets":
-        src_name, items = await _fetch_feed_parallel(MARKET_NEWS_FEEDS)
+        src_name, items = await _fetch_feeds_merged(MARKET_NEWS_FEEDS, per_feed=2, total_limit=6)
         if items:
-            summary = "\n".join(f"- {i['title']} ({i['link']})" for i in items)
+            summary = "\n".join(f"- {i['title']} [{i.get('source', '')}] ({i['link']})" for i in items)
             return {"category": "markets", "source": src_name, "items": items, "summary": summary, "result": summary}
 
     if cat == "space":
-        src_name, items = await _fetch_feed_parallel(SPACE_NEWS_FEEDS)
+        src_name, items = await _fetch_feeds_merged(SPACE_NEWS_FEEDS, per_feed=3, total_limit=5)
         if items:
             summary = "\n".join(f"- {i['title']} ({i['link']})" for i in items)
             return {"category": "space", "source": src_name, "items": items, "summary": summary, "result": summary}
@@ -935,32 +1049,24 @@ async def get_news(
             return {"category": "local", "location": local_q, "source": "Google News RSS", "items": items, "summary": summary, "result": summary}
 
     if cat == "politics":
-        primary_feeds = (
-            MAINSTREAM_POLITICS_FEEDS + CONSERVATIVE_MAGA_FEEDS[:2]
-            if lean in ("liberal", "mainstream", "left", "center")
-            else CONSERVATIVE_MAGA_FEEDS + MAINSTREAM_POLITICS_FEEDS[:2]
-        )
         if q:
-            search_q = f"{q} ({'conservative OR MAGA' if lean in ('conservative', 'maga', 'right') else 'politics'})"
-            gn_url = f"https://news.google.com/rss/search?q={quote_plus(search_q)}&hl=en-US&gl=US&ceid=US:en"
+            site_q = f"{q} (site:npr.org OR site:politico.com OR site:axios.com OR site:theguardian.com OR site:propublica.org OR site:foxnews.com)"
+            gn_url = f"https://news.google.com/rss/search?q={quote_plus(site_q)}&hl=en-US&gl=US&ceid=US:en"
             xml_text = await _get_text(gn_url)
             q_items = _parse_rss_items(xml_text or "", limit=5)
             if q_items:
                 summary = "\n".join(f"- {i['title']} ({i['link']})" for i in q_items)
-                return {"category": "politics", "lean": lean, "source": "Google News RSS", "items": q_items, "summary": summary, "result": summary}
+                return {"category": "politics", "source": "Google News RSS", "items": q_items, "summary": summary, "result": summary}
 
-        src_name, items = await _fetch_feed_parallel(primary_feeds)
+        src_name, items = await _fetch_feeds_merged(POLITICS_NEWS_FEEDS, per_feed=2, total_limit=6)
         if items:
-            summary = "\n".join(f"- {i['title']} ({i['link']})" for i in items)
-            return {"category": "politics", "lean": lean, "source": src_name, "items": items, "summary": summary, "result": summary}
+            summary = "\n".join(f"- {i['title']} [{i.get('source', '')}] ({i['link']})" for i in items)
+            return {"category": "politics", "source": src_name, "items": items, "summary": summary, "result": summary}
 
-    wire_q = f"{q} site:reuters.com OR site:apnews.com" if q else "site:reuters.com OR site:apnews.com top news"
-    gn_url = f"https://news.google.com/rss/search?q={quote_plus(wire_q)}&hl=en-US&gl=US&ceid=US:en"
-    xml_text = await _get_text(gn_url)
-    items = _parse_rss_items(xml_text or "", limit=5)
+    src_name, items = await _fetch_feeds_merged(GENERAL_NEWS_FEEDS, per_feed=2, total_limit=6)
     if items:
-        summary = "\n".join(f"- {i['title']} ({i['link']})" for i in items)
-        return {"category": cat, "source": "Google News RSS", "items": items, "summary": summary, "result": summary}
+        summary = "\n".join(f"- {i['title']} [{i.get('source', '')}] ({i['link']})" for i in items)
+        return {"category": cat, "source": src_name, "items": items, "summary": summary, "result": summary}
 
     fb = await search_chain(f"{q or 'latest news'} news headlines", limit=4)
     if fb:
@@ -1353,7 +1459,6 @@ async def get_distance(
     g1, g2 = await asyncio.gather(_geocode_city(origin), _geocode_city(dest))
     if g1 and g2:
         straight_miles = round(_haversine_miles(g1[0], g1[1], g2[0], g2[1]), 1)
-        # Commercial flight estimate: ~520 mph average cruise + 30 min climb/approach
         flight_sec = (straight_miles / 520.0) * 3600.0 + 1800.0
         flight_str = _format_duration(flight_sec)
 

@@ -1,0 +1,61 @@
+name: Fly Deploy
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: fly-deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  changes:
+    name: Check changed files
+    runs-on: ubuntu-latest
+    outputs:
+      agent: ${{ steps.filter.outputs.agent }}
+      tools: ${{ steps.filter.outputs.tools }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            agent:
+              - 'hello.py'
+              - 'fly.toml'
+              - 'gmail_helper.py'
+              - 'usage_tracker.py'
+              - 'Dockerfile'
+              - 'requirements.txt'
+            tools:
+              - 'tool_server.py'
+              - 'fly.tools.toml'
+              - 'Dockerfile'
+              - 'requirements.txt'
+
+  deploy-agent:
+    name: Deploy voice agent
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.agent == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+      - run: flyctl deploy --remote-only
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+
+  deploy-tools:
+    name: Deploy tools server
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.tools == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+      - run: flyctl deploy --config fly.tools.toml --remote-only
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}

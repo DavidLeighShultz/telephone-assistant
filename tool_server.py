@@ -31,7 +31,7 @@ API_SPORTS_KEY = os.getenv("API_SPORTS_KEY", "").strip()
 TMDB_API_KEY = os.getenv("TMDB_API_KEY", "").strip()
 OMDB_API_KEY = os.getenv("OMDB_API_KEY", "").strip()
 
-USER_AGENT = "ZeroCostVoiceAssistant/2.1 (contact@example.com)"
+USER_AGENT = "ZeroCostVoiceAssistant/2.2 (contact@example.com)"
 BROWSER_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -40,8 +40,8 @@ BROWSER_HEADERS = {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
 }
-TIMEOUT_SEC = 3.0
-ARTICLE_TIMEOUT_SEC = 6.0
+TIMEOUT_SEC = 2.8
+ARTICLE_TIMEOUT_SEC = 4.0
 
 _http_client: Optional[httpx.AsyncClient] = None
 
@@ -309,16 +309,84 @@ def _parse_rss_items(xml_text: str, limit: int = 5) -> List[Dict[str, str]]:
 
 
 # ==============================================================================
-# 0. QUOTE, USAGE TRACKING & DEFERRED EMAIL/SMS ENDPOINTS
+# 0. QUOTE (WITH WEEKEND-SAFE GOLD/COMMODITIES), USAGE & EMAIL/SMS STUBS
 # ==============================================================================
+SYMBOL_ALIASES: Dict[str, str] = {
+    "GOLD": "GC=F",
+    "GOLD PRICE": "GC=F",
+    "SPOT GOLD": "GC=F",
+    "XAU": "GC=F",
+    "XAUUSD": "GC=F",
+    "XAU-USD": "GC=F",
+    "SILVER": "SI=F",
+    "XAG": "SI=F",
+    "XAGUSD": "SI=F",
+    "OIL": "CL=F",
+    "CRUDE OIL": "CL=F",
+    "WTI": "CL=F",
+    "TESLA": "TSLA",
+    "THE METALS COMPANY": "TMC",
+    "METALS COMPANY": "TMC",
+}
+
+COMPANY_TICKER_ALIASES: Dict[str, str] = {
+    "tesla": "TSLA",
+    "the metals company": "TMC",
+    "metals company": "TMC",
+    "apple": "AAPL",
+    "nvidia": "NVDA",
+    "microsoft": "MSFT",
+    "amazon": "AMZN",
+    "google": "GOOGL",
+    "alphabet": "GOOGL",
+    "meta": "META",
+    "palantir": "PLTR",
+}
+
+
+async def _resolve_ticker(query: str) -> Optional[str]:
+    q = (query or "").strip()
+    if not q:
+        return None
+    ql = re.sub(r"\b(stock|news|shares|price|latest|about|on|for|today|the latest)\b", " ", q, flags=re.I)
+    ql = re.sub(r"\s+", " ", ql).strip().lower()
+    if not ql:
+        return None
+
+    for name, ticker in COMPANY_TICKER_ALIASES.items():
+        if name in ql:
+            return ticker
+
+    direct = re.fullmatch(r"[A-Za-z]{1,5}(?:-[A-Za-z]{2,4})?", ql)
+    if direct:
+        return ql.upper()
+
+    data = await _get_json(
+        "https://query1.finance.yahoo.com/v1/finance/search",
+        params={"q": ql, "quotesCount": 3, "newsCount": 0},
+        headers=BROWSER_HEADERS,
+        timeout=TIMEOUT_SEC,
+    )
+    if isinstance(data, dict) and isinstance(data.get("quotes"), list):
+        for quote in data["quotes"]:
+            sym = (quote.get("symbol") or "").strip().upper()
+            qtype = (quote.get("quoteType") or "").upper()
+            if sym and qtype in ("EQUITY", "ETF", "CRYPTOCURRENCY", "FUTURE", "INDEX"):
+                return sym
+    return None
+
+
 @app.post("/tools/get_quote")
 async def get_quote(
     req: QuoteRequest, x_api_key: Optional[str] = Header(default=None)
 ) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
-    sym = (req.symbol or "").strip().upper()
-    if not sym:
+    raw_sym = (req.symbol or "").strip().upper()
+    if not raw_sym:
         return {"result": "Need a ticker or crypto symbol for that."}
+
+    display_name = "Gold (COMEX futures)" if raw_sym in ("GOLD", "GOLD PRICE", "SPOT GOLD", "XAU", "XAUUSD", "XAU-USD") else raw_sym
+    sym = SYMBOL_ALIASES.get(raw_sym, raw_sym)
 
     if sym in ("BTC", "BTC-USD", "BTCUSD", "BITCOIN"):
         cg = await _get_json(
@@ -342,34 +410,51 @@ async def get_quote(
             price = float(data["c"])
             change = data.get("d")
             pct = data.get("dp")
-            msg = f"{sym} is at ${price:,.2f}"
+            msg = f"{display_name} is at ${price:,.2f}"
             if change is not None and pct is not None:
                 msg += f" ({float(change):+.2f}, {float(pct):+.2f}%)"
             return {"result": msg + "."}
 
+    # Use 5d range so weekends/holidays still return Friday's last traded/close price
     yahoo = await _get_json(
         f"https://query1.finance.yahoo.com/v8/finance/chart/{quote_plus(sym)}",
-        params={"interval": "1d", "range": "1d"},
+        params={"interval": "1d", "range": "5d"},
+        headers=BROWSER_HEADERS,
     )
     if isinstance(yahoo, dict):
         results = yahoo.get("chart", {}).get("result") or []
         if results:
             meta = results[0].get("meta", {})
             price = meta.get("regularMarketPrice")
+            market_time = meta.get("regularMarketTime")
             prev = meta.get("chartPreviousClose") or meta.get("previousClose")
+
+            # Fallback to last non-null close from 5-day series if regularMarketPrice is absent
+            if price is None:
+                closes = ((results[0].get("indicators") or {}).get("quote") or [{}])[0].get("close") or []
+                timestamps = results[0].get("timestamp") or []
+                for idx in range(len(closes) - 1, -1, -1):
+                    if closes[idx] is not None:
+                        price = closes[idx]
+                        if idx < len(timestamps):
+                            market_time = timestamps[idx]
+                        break
+
             if price is not None:
-                msg = f"{sym} is at ${float(price):,.2f}"
+                msg = f"{display_name} last traded at ${float(price):,.2f}"
                 if prev:
                     diff = float(price) - float(prev)
                     pct = (diff / float(prev)) * 100.0 if float(prev) else 0.0
                     msg += f" ({diff:+,.2f}, {pct:+.2f}%)"
+                if market_time:
+                    msg += f" as of {_format_ts(market_time)}"
                 return {"result": msg + "."}
 
-    fb = await search_chain(f"{sym} price USD today", limit=2)
+    fb = await search_chain(f"{raw_sym} last closing price USD", limit=2)
     if fb:
         return {"result": f"{fb[0]['title']}: {fb[0]['snippet']}"}
 
-    return {"result": f"Couldn't pull a live quote for {sym} right now."}
+    return {"result": f"Couldn't pull a live or last closing quote for {display_name} right now."}
 
 
 @app.post("/tools/log_call")
@@ -804,6 +889,8 @@ OPEN_ACCESS_DOMAINS = (
     "politico.com",
     "propublica.org",
     "foxnews.com",
+    "finance.yahoo.com",
+    "benzinga.com",
 )
 
 
@@ -887,7 +974,7 @@ async def read_article(
     site_filter = " OR ".join(f"site:{d}" for d in ("npr.org", "bbc.com", "cnbc.com", "axios.com", "politico.com", "theguardian.com"))
     gn_url = f"https://news.google.com/rss/search?q={quote_plus(f'{headline_q} ({site_filter})')}&hl=en-US&gl=US&ceid=US:en"
     xml_text = await _get_text(gn_url, timeout=ARTICLE_TIMEOUT_SEC)
-    alt_items = _parse_rss_items(xml_text or "", limit=3)
+    alt_items = _parse_rss_items(xml_text or "", limit=2)
     for item in alt_items:
         alt_url = (item.get("link") or "").strip()
         if not alt_url:
@@ -911,7 +998,7 @@ async def read_article(
 
 
 # ==============================================================================
-# 5. NEWS CHAIN (MARKETS, FINANCIAL, POLITICS & GENERAL)
+# 5. NEWS CHAIN (MARKETS, STOCKS, POTUS SCHEDULE, POLITICS & GENERAL)
 # ==============================================================================
 MARKET_NEWS_FEEDS = [
     ("CNBC Top News", "https://www.cnbc.com/id/100003114/device/rss/rss.html"),
@@ -942,6 +1029,22 @@ SPACE_NEWS_FEEDS = [
 ]
 
 
+async def _fetch_potus_schedule() -> Optional[Dict[str, Any]]:
+    kadoa_url = "https://www.kadoa.com/potus/schedule"
+    html = await _get_text(kadoa_url, headers=BROWSER_HEADERS, timeout=ARTICLE_TIMEOUT_SEC)
+    text = _extract_article_text(html or "", max_chars=2500)
+    if _is_likely_paywall_or_thin(text):
+        text = await _fetch_jina_reader(kadoa_url)
+    if text and len(text.strip()) >= 80:
+        return {"category": "politics", "source": "Kadoa POTUS Schedule", "url": kadoa_url, "summary": text, "result": text}
+
+    fb = await search_chain("President Trump daily public schedule Roll Call Factbase", limit=3)
+    if fb:
+        summary = "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)
+        return {"category": "politics", "source": fb[0]["source"], "summary": summary, "result": summary}
+    return None
+
+
 async def _fetch_feeds_merged(
     feeds: List[Tuple[str, str]], per_feed: int = 2, total_limit: int = 6
 ) -> Tuple[str, List[Dict[str, str]]]:
@@ -968,18 +1071,25 @@ async def get_news(
 ) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
     q = (req.query or "").strip()
+    ql = q.lower()
     cat = (req.category or "").strip().lower()
     loc = (req.location or "").strip()
 
+    # Dedicated path for President Trump's public schedule
+    if "schedule" in ql and any(k in ql for k in ("trump", "president", "potus", "white house")):
+        sched = await _fetch_potus_schedule()
+        if sched:
+            return sched
+
     if not cat:
-        ql = q.lower()
         if any(k in ql for k in ("spacex", "starship", "nasa", "rocket", "launch", "orbit", "space")):
             cat = "space"
         elif any(
             k in ql
             for k in (
-                "stock", "market", "wall street", "nasdaq", "dow", "s&p",
+                "stock", "stocks", "ticker", "market", "wall street", "nasdaq", "dow", "s&p",
                 "earnings", "fed", "inflation", "treasury", "yield", "bond", "finance",
+                "tesla", "metals company", "tsla", "tmc",
             )
         ):
             cat = "markets"
@@ -996,16 +1106,20 @@ async def get_news(
         else:
             cat = "general"
 
-    # Per-ticker Yahoo Finance RSS when asking about a specific stock/ticker
-    ticker_match = re.fullmatch(r"[A-Za-z]{1,5}(?:-[A-Za-z]{2,4})?", q)
-    if cat == "markets" and ticker_match:
-        sym = q.upper()
-        yf_url = f"https://feeds.finance.yahoo.com/rss/2.0/headline?s={quote_plus(sym)}&region=US&lang=en-US"
-        xml_text = await _get_text(yf_url)
-        yf_items = _parse_rss_items(xml_text or "", limit=5)
-        if yf_items:
-            summary = "\n".join(f"- {i['title']} ({i['link']})" for i in yf_items)
-            return {"category": "markets", "source": f"Yahoo Finance ({sym})", "items": yf_items, "summary": summary, "result": summary}
+    # Stock-specific news: resolve company name or ticker -> Yahoo Finance RSS + open-access Google News RSS
+    if cat == "markets" and q:
+        sym = await _resolve_ticker(q)
+        if sym:
+            yf_url = f"https://feeds.finance.yahoo.com/rss/2.0/headline?s={quote_plus(sym)}&region=US&lang=en-US"
+            gn_stock_q = f"{sym} stock (site:cnbc.com OR site:marketwatch.com OR site:finance.yahoo.com OR site:seekingalpha.com OR site:benzinga.com)"
+            gn_url = f"https://news.google.com/rss/search?q={quote_plus(gn_stock_q)}&hl=en-US&gl=US&ceid=US:en"
+            yf_xml, gn_xml = await asyncio.gather(_get_text(yf_url), _get_text(gn_url))
+            yf_items = _parse_rss_items(yf_xml or "", limit=4)
+            gn_items = _parse_rss_items(gn_xml or "", limit=3)
+            combined = yf_items + [i for i in gn_items if i["title"] not in {x["title"] for x in yf_items}]
+            if combined:
+                summary = "\n".join(f"- {i['title']} ({i['link']})" for i in combined[:6])
+                return {"category": "markets", "symbol": sym, "source": f"Yahoo Finance & Stock News ({sym})", "items": combined[:6], "summary": summary, "result": summary}
 
     if cat == "markets" and FINNHUB_API_KEY:
         fin_news = await _get_json(

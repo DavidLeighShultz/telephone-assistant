@@ -3,6 +3,7 @@ import json
 import math
 import os
 import re
+import time
 import xml.etree.ElementTree as ET
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -44,6 +45,8 @@ TIMEOUT_SEC = 2.8
 ARTICLE_TIMEOUT_SEC = 4.0
 
 _http_client: Optional[httpx.AsyncClient] = None
+_SPORTS_CACHE: Dict[str, Tuple[float, str]] = {}
+_SPORTS_CACHE_TTL_SEC = 90.0
 
 
 @asynccontextmanager
@@ -246,7 +249,7 @@ async def _get_text(
 
 
 def _clean_html(text: str) -> str:
-    cleaned = re.sub(r"<(script|style|noscript)[^>]*>.*?</\1>", " ", text or "", flags=re.S | re.I)
+    cleaned = re.sub(r"<(script|style|noscript)[^>]*>.*?</>", " ", text or "", flags=re.S | re.I)
     cleaned = re.sub(r"<[^>]+>", " ", cleaned)
     cleaned = unescape(cleaned)
     return re.sub(r"\s+", " ", cleaned).strip()
@@ -256,19 +259,20 @@ def _extract_article_text(html: str, max_chars: int = 3500) -> str:
     if not html:
         return ""
     body = re.sub(
-        r"<(script|style|noscript|nav|header|footer|aside)[^>]*>.*?</\1>",
+        r"<(script|style|noscript|nav|header|footer|aside)[^>]*>.*?</>",
         " ",
         html,
         flags=re.S | re.I,
     )
     chunks: List[str] = []
-    for match in re.finditer(r"<(h[1-4]|li|tr|p)[^>]*>(.*?)</\1>", body, flags=re.S | re.I):
+    for match in re.finditer(r"<(h[1-4]|li|tr|p)[^>]*>(.*?)</>", body, flags=re.S | re.I):
         tag = match.group(1).lower()
         txt = _clean_html(match.group(2))
         if not txt:
             continue
         if tag.startswith("h") and len(txt) >= 4:
-            chunks.append(f"\n## {txt}")
+            chunks.append(f"
+## {txt}")
         elif tag == "li" and len(txt) >= 8:
             chunks.append(f"- {txt}")
         elif tag == "tr" and len(txt) >= 10:
@@ -276,7 +280,8 @@ def _extract_article_text(html: str, max_chars: int = 3500) -> str:
         elif tag == "p" and len(txt) >= 25:
             chunks.append(txt)
     if chunks:
-        return "\n".join(chunks)[:max_chars].strip()
+        return "
+".join(chunks)[:max_chars].strip()
     return _clean_html(body)[:max_chars].strip()
 
 
@@ -361,7 +366,7 @@ async def _resolve_ticker(query: str) -> Optional[str]:
     q = (query or "").strip()
     if not q:
         return None
-    ql = re.sub(r"\b(stock|news|shares|price|latest|about|on|for|today|the latest)\b", " ", q, flags=re.I)
+    ql = re.sub(r"(stock|news|shares|price|latest|about|on|for|today|the latest)", " ", q, flags=re.I)
     ql = re.sub(r"\s+", " ", ql).strip().lower()
     if not ql:
         return None
@@ -926,7 +931,8 @@ async def web_search(
         msg = f"Nothing came back for '{req.query}'."
         return {"results": [], "summary": msg, "result": msg}
     lines = [f"- {r['title']}: {r['snippet']}" for r in results[:3]]
-    summary = "\n".join(lines)
+    summary = "
+".join(lines)
     return {"results": results, "source": results[0]["source"], "summary": summary, "result": summary}
 
 
@@ -954,7 +960,10 @@ async def _fetch_jina_reader(url: str) -> str:
     if not md:
         return ""
     cleaned = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", md)
-    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    cleaned = re.sub(r"
+{3,}", "
+
+", cleaned).strip()
     return cleaned[:4500].strip()
 
 
@@ -1041,7 +1050,8 @@ def _filter_schedule_for_scope(raw_text: str, query_low: str, today_et: datetime
     want_tomorrow = "tomorrow" in query_low
     want_today = "today" in query_low and not want_tomorrow
     if not want_today and not want_tomorrow:
-        return "\n".join(lines[:36])
+        return "
+".join(lines[:36])
 
     target_labels = ["tomorrow", tomorrow_label] if want_tomorrow else ["today", today_label]
     selected: List[str] = []
@@ -1049,7 +1059,7 @@ def _filter_schedule_for_scope(raw_text: str, query_low: str, today_et: datetime
     for ln in lines:
         low = ln.lower()
         is_day_header = bool(
-            re.match(r"^(today|tomorrow|yesterday)\b", low)
+            re.match(r"^(today|tomorrow|yesterday)", low)
             or re.match(r"^(monday|tuesday|wednesday|thursday|friday|saturday|sunday),\s+[a-z]+\s+\d+", low)
         )
         if is_day_header:
@@ -1064,7 +1074,9 @@ def _filter_schedule_for_scope(raw_text: str, query_low: str, today_et: datetime
             if len(selected) >= 14:
                 break
 
-    return "\n".join(selected) if selected else "\n".join(lines[:28])
+    return "
+".join(selected) if selected else "
+".join(lines[:28])
 
 
 async def _fetch_potus_schedule(query: str = "") -> Optional[Dict[str, Any]]:
@@ -1088,7 +1100,8 @@ async def _fetch_potus_schedule(query: str = "") -> Optional[Dict[str, Any]]:
 
     fb = await search_chain(f"President Trump schedule {now_et.strftime('%B %d, %Y')} {tomorrow_et.strftime('%B %d, %Y')}", limit=3)
     if fb:
-        summary = "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)
+        summary = "
+".join(f"- {r['title']}: {r['snippet']}" for r in fb)
         return {"category": "politics", "source": fb[0]["source"], "summary": summary, "result": summary}
     return None
 
@@ -1149,7 +1162,8 @@ async def get_news(
             gn_items = _parse_rss_items(gn_xml or "", limit=3)
             combined = yf_items + [i for i in gn_items if i["title"] not in {x["title"] for x in yf_items}]
             if combined:
-                summary = "\n".join(f"- {i['title']} ({i['link']})" for i in combined[:6])
+                summary = "
+".join(f"- {i['title']} ({i['link']})" for i in combined[:6])
                 return {"category": "markets", "symbol": sym, "source": f"Yahoo Finance & Stock News ({sym})", "items": combined[:6], "summary": summary, "result": summary}
 
     if cat == "markets" and FINNHUB_API_KEY:
@@ -1157,19 +1171,22 @@ async def get_news(
         if isinstance(fin_news, list) and fin_news:
             items = [{"title": n.get("headline", ""), "summary": _clean_html(n.get("summary", ""))[:220], "published": _format_ts(n.get("datetime")), "link": n.get("url", "")} for n in fin_news[:5] if n.get("headline")]
             if items:
-                summary = "\n".join(f"- {i['title']} ({i['link']})" for i in items)
+                summary = "
+".join(f"- {i['title']} ({i['link']})" for i in items)
                 return {"category": "markets", "source": "Finnhub", "items": items, "summary": summary, "result": summary}
 
     if cat == "markets":
         src_name, items = await _fetch_feeds_merged(MARKET_NEWS_FEEDS, per_feed=2, total_limit=6)
         if items:
-            summary = "\n".join(f"- {i['title']} [{i.get('source', '')}] ({i['link']})" for i in items)
+            summary = "
+".join(f"- {i['title']} [{i.get('source', '')}] ({i['link']})" for i in items)
             return {"category": "markets", "source": src_name, "items": items, "summary": summary, "result": summary}
 
     if cat == "space":
         src_name, items = await _fetch_feeds_merged(SPACE_NEWS_FEEDS, per_feed=3, total_limit=5)
         if items:
-            summary = "\n".join(f"- {i['title']} ({i['link']})" for i in items)
+            summary = "
+".join(f"- {i['title']} ({i['link']})" for i in items)
             return {"category": "space", "source": src_name, "items": items, "summary": summary, "result": summary}
 
     if cat == "local":
@@ -1178,7 +1195,8 @@ async def get_news(
         xml_text = await _get_text(gn_url)
         items = _parse_rss_items(xml_text or "", limit=5)
         if items:
-            summary = "\n".join(f"- {i['title']} ({i['link']})" for i in items)
+            summary = "
+".join(f"- {i['title']} ({i['link']})" for i in items)
             return {"category": "local", "location": local_q, "source": "Google News RSS", "items": items, "summary": summary, "result": summary}
 
     if cat == "politics":
@@ -1188,22 +1206,26 @@ async def get_news(
             xml_text = await _get_text(gn_url)
             q_items = _parse_rss_items(xml_text or "", limit=5)
             if q_items:
-                summary = "\n".join(f"- {i['title']} ({i['link']})" for i in q_items)
+                summary = "
+".join(f"- {i['title']} ({i['link']})" for i in q_items)
                 return {"category": "politics", "source": "Google News RSS", "items": q_items, "summary": summary, "result": summary}
 
         src_name, items = await _fetch_feeds_merged(POLITICS_NEWS_FEEDS, per_feed=2, total_limit=6)
         if items:
-            summary = "\n".join(f"- {i['title']} [{i.get('source', '')}] ({i['link']})" for i in items)
+            summary = "
+".join(f"- {i['title']} [{i.get('source', '')}] ({i['link']})" for i in items)
             return {"category": "politics", "source": src_name, "items": items, "summary": summary, "result": summary}
 
     src_name, items = await _fetch_feeds_merged(GENERAL_NEWS_FEEDS, per_feed=2, total_limit=6)
     if items:
-        summary = "\n".join(f"- {i['title']} [{i.get('source', '')}] ({i['link']})" for i in items)
+        summary = "
+".join(f"- {i['title']} [{i.get('source', '')}] ({i['link']})" for i in items)
         return {"category": cat, "source": src_name, "items": items, "summary": summary, "result": summary}
 
     fb = await search_chain(f"{q or 'latest news'} news headlines", limit=4)
     if fb:
-        summary = "\n".join(f"- {r['title']}: {r['snippet']} ({r['url']})" for r in fb)
+        summary = "
+".join(f"- {r['title']}: {r['snippet']} ({r['url']})" for r in fb)
         return {"category": cat, "source": fb[0]["source"], "items": fb, "summary": summary, "result": summary}
 
     msg = "Couldn't pull fresh headlines right now."
@@ -1211,7 +1233,7 @@ async def get_news(
 
 
 # ==============================================================================
-# 7. SPORTS SCORES (TODAY / YESTERDAY / LAST WEEK / LAST GAME + FALLBACKS)
+# 7. SPORTS SCORES & SCHEDULES (ESPN TEAM SCHEDULE + API-SPORTS + CACHE)
 # ==============================================================================
 ESPN_LEAGUES: Dict[str, Tuple[str, str]] = {
     "nfl": ("football", "nfl"),
@@ -1230,19 +1252,44 @@ ESPN_LEAGUES: Dict[str, Tuple[str, str]] = {
     "premier league": ("soccer", "eng.1"),
 }
 
-TEAM_KEYWORDS: Dict[str, Tuple[str, str]] = {
-    "eagles": ("football", "nfl"),
-    "philadelphia eagles": ("football", "nfl"),
-    "chiefs": ("football", "nfl"),
-    "cowboys": ("football", "nfl"),
-    "49ers": ("football", "nfl"),
-    "seahawks": ("football", "nfl"),
-    "lakers": ("basketball", "nba"),
-    "celtics": ("basketball", "nba"),
-    "warriors": ("basketball", "nba"),
-    "dodgers": ("baseball", "mlb"),
-    "yankees": ("baseball", "mlb"),
+TEAM_ALIASES: Dict[str, Tuple[str, str, str]] = {
+    "eagles": ("Philadelphia Eagles", "football", "nfl"),
+    "philadelphia eagles": ("Philadelphia Eagles", "football", "nfl"),
+    "chiefs": ("Kansas City Chiefs", "football", "nfl"),
+    "cowboys": ("Dallas Cowboys", "football", "nfl"),
+    "49ers": ("San Francisco 49ers", "football", "nfl"),
+    "niners": ("San Francisco 49ers", "football", "nfl"),
+    "seahawks": ("Seattle Seahawks", "football", "nfl"),
+    "lakers": ("Los Angeles Lakers", "basketball", "nba"),
+    "celtics": ("Boston Celtics", "basketball", "nba"),
+    "warriors": ("Golden State Warriors", "basketball", "nba"),
+    "dodgers": ("Los Angeles Dodgers", "baseball", "mlb"),
+    "yankees": ("New York Yankees", "baseball", "mlb"),
 }
+
+WEEKDAY_MAP = {
+    "monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3,
+    "friday": 4, "saturday": 5, "sunday": 6,
+}
+
+
+def _detect_sports_intent(q_low: str) -> str:
+    if any(k in q_low for k in ("who next", "next game", "next time", "playing next", "upcoming", "schedule")):
+        return "next_game"
+    if "tomorrow" in q_low:
+        return "tomorrow"
+    if "yesterday" in q_low:
+        return "yesterday"
+    if "last week" in q_low:
+        return "last_week"
+    if any(k in q_low for k in ("last game", "latest game", "previous game", "last played")):
+        return "last_game"
+    if "today" in q_low:
+        return "today"
+    for wd in WEEKDAY_MAP:
+        if wd in q_low:
+            return f"weekday:{wd}"
+    return "general"
 
 
 def _espn_status_tag(ev: Dict[str, Any]) -> str:
@@ -1255,69 +1302,101 @@ def _espn_status_tag(ev: Dict[str, Any]) -> str:
     return "UPCOMING"
 
 
-def _format_espn_event(ev: Dict[str, Any]) -> str:
+def _format_espn_event(ev: Dict[str, Any], tz_name: Optional[str] = None) -> Tuple[str, Optional[datetime], str]:
+    tz = ZoneInfo(tz_name) if tz_name else DEFAULT_TZ
+    dt_local: Optional[datetime] = None
+    date_raw = ev.get("date") or ""
+    if date_raw:
+        try:
+            dt_local = datetime.fromisoformat(date_raw.replace("Z", "+00:00")).astimezone(tz)
+        except Exception:
+            dt_local = None
+
     comps = (ev.get("competitions") or [{}])[0]
     competitors = comps.get("competitors") or []
-    if len(competitors) < 2:
-        return ev.get("shortName") or ev.get("name") or "Game"
-    team_a, team_b = competitors[0], competitors[1]
-    name_a = (team_a.get("team") or {}).get("abbreviation") or (team_a.get("team") or {}).get("shortDisplayName", "Team A")
-    name_b = (team_b.get("team") or {}).get("abbreviation") or (team_b.get("team") or {}).get("shortDisplayName", "Team B")
-    score_a = team_a.get("score", "0")
-    score_b = team_b.get("score", "0")
     tag = _espn_status_tag(ev)
-    dt_str = (ev.get("date") or "")[:10]
-    detail = ((ev.get("status") or {}).get("type") or {}).get("shortDetail") or ""
-    return f"[{tag} {dt_str}] {name_b} {score_b} at {name_a} {score_a} ({detail})"
+    when_txt = dt_local.strftime("%a %b %d %I:%M %p %Z") if dt_local else date_raw[:10]
+
+    if len(competitors) >= 2:
+        team_a, team_b = competitors[0], competitors[1]
+        name_a = (team_a.get("team") or {}).get("shortDisplayName") or (team_a.get("team") or {}).get("abbreviation") or "Team A"
+        name_b = (team_b.get("team") or {}).get("shortDisplayName") or (team_b.get("team") or {}).get("abbreviation") or "Team B"
+        score_a = (team_a.get("score") or {}).get("displayValue") if isinstance(team_a.get("score"), dict) else team_a.get("score")
+        score_b = (team_b.get("score") or {}).get("displayValue") if isinstance(team_b.get("score"), dict) else team_b.get("score")
+        if tag == "UPCOMING":
+            return f"[{tag} {when_txt}] {name_b} at {name_a}", dt_local, tag
+        return f"[{tag} {when_txt}] {name_b} {score_b or 0} at {name_a} {score_a or 0}", dt_local, tag
+    return f"[{tag} {when_txt}] {ev.get('shortName') or ev.get('name') or 'Game'}", dt_local, tag
 
 
-async def _fetch_api_sports_nfl_fallback(target_date: str) -> List[str]:
-    if not API_SPORTS_KEY:
-        return []
-    data = await _get_json(
-        "https://v1.american-football.api-sports.io/games",
-        params={"date": target_date},
-        headers={"x-apisports-key": API_SPORTS_KEY},
-    )
-    games = (data or {}).get("response") if isinstance(data, dict) else None
-    if not isinstance(games, list) or not games:
-        return []
-    lines: List[str] = []
-    for g in games[:8]:
-        teams = g.get("teams") or {}
-        scores = g.get("scores") or {}
-        status = ((g.get("game") or {}).get("status") or {}).get("short") or ""
-        home = (teams.get("home") or {}).get("name", "Home")
-        away = (teams.get("away") or {}).get("name", "Away")
-        hs = (scores.get("home") or {}).get("total", "0")
-        as_ = (scores.get("away") or {}).get("total", "0")
-        tag = "FINAL" if status in ("FT", "AOT") else ("LIVE" if status in ("Q1", "Q2", "Q3", "Q4", "OT") else "UPCOMING")
-        lines.append(f"[{tag} {target_date}] {away} {as_} at {home} {hs} ({status})")
-    return lines
-
-
-async def _fetch_thesportsdb_last_events(team_query: str) -> List[str]:
-    search = await _get_json(
-        "https://www.thesportsdb.com/api/v1/json/123/searchteams.php",
-        params={"t": team_query},
-    )
-    teams = (search or {}).get("teams") if isinstance(search, dict) else None
-    if not isinstance(teams, list) or not teams:
-        return []
-    team_id = teams[0].get("idTeam")
+async def _fetch_espn_team_schedule(sport: str, league: str, team_query: str) -> List[Dict[str, Any]]:
+    teams_data = await _get_json(f"https://site.api.espn.com/apis/site/v2/sports/{sport}/{league}/teams")
+    sports_list = ((teams_data or {}).get("sports") or [{}])
+    leagues_list = (sports_list[0].get("leagues") or [{}]) if sports_list else [{}]
+    teams = (leagues_list[0].get("teams") or []) if leagues_list else []
+    team_id = ""
+    q_low = team_query.lower()
+    for item in teams:
+        t = (item or {}).get("team") or {}
+        names = " ".join(str(t.get(k) or "") for k in ("displayName", "shortDisplayName", "name", "nickname", "abbreviation")).lower()
+        if q_low in names or any(tok in names for tok in q_low.split() if len(tok) > 3):
+            team_id = str(t.get("id") or "")
+            if team_id:
+                break
     if not team_id:
         return []
-    last = await _get_json(f"https://www.thesportsdb.com/api/v1/json/123/eventslast.php?id={team_id}")
-    evs = (last or {}).get("results") if isinstance(last, dict) else None
-    if not isinstance(evs, list) or not evs:
-        return []
-    lines: List[str] = []
-    for ev in evs[:3]:
-        lines.append(
-            f"[FINAL {ev.get('dateEvent', '')}] {ev.get('strAwayTeam', '')} {ev.get('intAwayScore', '')} "
-            f"at {ev.get('strHomeTeam', '')} {ev.get('intHomeScore', '')}"
-        )
-    return lines
+    sched = await _get_json(f"https://site.api.espn.com/apis/site/v2/sports/{sport}/{league}/teams/{team_id}/schedule")
+    events = (sched or {}).get("events")
+    return events if isinstance(events, list) else []
+
+
+async def _fetch_api_sports_nfl_fallback(team_name: str, intent: str, now_local: datetime) -> Optional[str]:
+    if not API_SPORTS_KEY:
+        return None
+    season = now_local.year if now_local.month >= 8 else now_local.year - 1
+    headers = {"x-apisports-key": API_SPORTS_KEY}
+    teams_data = await _get_json(
+        "https://v1.american-football.api-sports.io/teams",
+        params={"search": team_name.split()[-1]},
+        headers=headers,
+    )
+    resp_teams = (teams_data or {}).get("response") or []
+    if not resp_teams:
+        return None
+    team_id = ((resp_teams[0] or {}).get("team") or {}).get("id")
+    if not team_id:
+        return None
+    games_data = await _get_json(
+        "https://v1.american-football.api-sports.io/games",
+        params={"league": 1, "season": season, "team": team_id},
+        headers=headers,
+    )
+    games = (games_data or {}).get("response") or []
+    if not games:
+        return None
+    finished: List[Tuple[str, str]] = []
+    upcoming: List[Tuple[str, str]] = []
+    for g in games:
+        status = ((g.get("game") or {}).get("status") or {}).get("short") or ""
+        date_val = ((g.get("game") or {}).get("date") or {}).get("date") or ""
+        teams = g.get("teams") or {}
+        scores = g.get("scores") or {}
+        home = (teams.get("home") or {}).get("name") or "Home"
+        away = (teams.get("away") or {}).get("name") or "Away"
+        hs = (scores.get("home") or {}).get("total")
+        as_ = (scores.get("away") or {}).get("total")
+        if status in ("FT", "AOT") and hs is not None and as_ is not None:
+            finished.append((date_val, f"[FINAL {date_val}] {away} {as_} at {home} {hs}"))
+        elif status in ("NS", "TBD"):
+            upcoming.append((date_val, f"[UPCOMING {date_val}] {away} at {home}"))
+    if intent in ("next_game", "tomorrow") or intent.startswith("weekday:"):
+        if upcoming:
+            upcoming.sort(key=lambda x: x[0])
+            return upcoming[0][1]
+    if finished:
+        finished.sort(key=lambda x: x[0], reverse=True)
+        return finished[0][1]
+    return None
 
 
 @app.post("/tools/get_sports_scores")
@@ -1328,84 +1407,107 @@ async def get_sports_scores(
     raw = (req.league or "").strip().lower()
     q_low = (req.query or req.league or "").strip().lower()
     now_local = _now_local(req.tz_name)
+    intent = _detect_sports_intent(q_low)
 
-    sport_path: Optional[Tuple[str, str]] = None
-    for kw, path in TEAM_KEYWORDS.items():
-        if kw in q_low:
-            sport_path = path
+    team_match: Optional[Tuple[str, str, str]] = None
+    for alias, info in TEAM_ALIASES.items():
+        if alias in q_low:
+            team_match = info
             break
-    if not sport_path:
-        for key, val in ESPN_LEAGUES.items():
-            if key in raw or key in q_low:
-                sport_path = val
-                break
-    if not sport_path:
-        sport_path = ("football", "nfl")
 
-    sport, league = sport_path
-    team_match = next((kw for kw in TEAM_KEYWORDS if kw in q_low), "")
-
-    # Team-specific "last game" lookup across recent days
-    if team_match or "last game" in q_low:
-        matched_finals: List[str] = []
-        for offset in range(0, 10):
-            dt = now_local - timedelta(days=offset)
-            d_str = dt.strftime("%Y%m%d")
-            data = await _get_json(f"https://site.api.espn.com/apis/site/v2/sports/{sport}/{league}/scoreboard", params={"dates": d_str})
-            events = (data or {}).get("events") if isinstance(data, dict) else None
-            if not isinstance(events, list):
-                continue
-            for ev in events:
-                ev_txt = _format_espn_event(ev)
-                if _espn_status_tag(ev) == "FINAL":
-                    if not team_match or team_match in ev_txt.lower() or team_match in (ev.get("name") or "").lower():
-                        matched_finals.append(ev_txt)
-            if matched_finals:
-                break
-        if matched_finals:
-            summary = f"Last completed {league.upper()} game:\n" + "\n".join(f"- {ln}" for ln in matched_finals[:3])
-            return {"league": league, "source": "ESPN", "scores": matched_finals[:3], "summary": summary, "result": summary}
-
-        tsdb_lines = await _fetch_thesportsdb_last_events(team_match or league)
-        if tsdb_lines:
-            summary = f"Recent {league.upper()} results:\n" + "\n".join(f"- {ln}" for ln in tsdb_lines)
-            return {"league": league, "source": "TheSportsDB", "scores": tsdb_lines, "summary": summary, "result": summary}
-
-    # Relative date windows: yesterday / last week / today
-    if "yesterday" in q_low:
-        dates_to_check = [(now_local - timedelta(days=1)).strftime("%Y%m%d")]
-    elif "last week" in q_low:
-        dates_to_check = [(now_local - timedelta(days=d)).strftime("%Y%m%d") for d in range(6, 13)]
+    if team_match:
+        team_name, sport, league = team_match
     else:
-        dates_to_check = [now_local.strftime("%Y%m%d")]
+        sport_path = next((val for key, val in ESPN_LEAGUES.items() if key in raw or key in q_low), ("football", "nfl"))
+        sport, league = sport_path
+        team_name = ""
 
+    cache_key = f"{sport}:{league}:{team_name}:{intent}:{q_low}:{now_local.strftime('%Y-%m-%d')}"
+    cached = _SPORTS_CACHE.get(cache_key)
+    if cached and (time.monotonic() - cached[0]) < _SPORTS_CACHE_TTL_SEC:
+        return {"league": league, "source": "cache", "summary": cached[1], "result": cached[1]}
+
+    if team_name:
+        events = await _fetch_espn_team_schedule(sport, league, team_name)
+        parsed = [_format_espn_event(ev, req.tz_name) for ev in events]
+
+        target_date = None
+        if intent == "today":
+            target_date = now_local.date()
+        elif intent == "yesterday":
+            target_date = (now_local - timedelta(days=1)).date()
+        elif intent == "tomorrow":
+            target_date = (now_local + timedelta(days=1)).date()
+        elif intent.startswith("weekday:"):
+            wd_idx = WEEKDAY_MAP[intent.split(":", 1)[1]]
+            days_ahead = (wd_idx - now_local.weekday()) % 7
+            target_date = (now_local + timedelta(days=days_ahead)).date()
+
+        if target_date is not None:
+            dated = [txt for txt, dt_local, _ in parsed if dt_local and dt_local.date() == target_date]
+            if dated:
+                result = " | ".join(dated[:2])
+                _SPORTS_CACHE[cache_key] = (time.monotonic(), result)
+                return {"league": league, "source": "ESPN", "summary": result, "result": result}
+            upcoming_after = [(dt_local, txt) for txt, dt_local, tag in parsed if dt_local and tag == "UPCOMING" and dt_local >= now_local]
+            upcoming_after.sort(key=lambda x: x[0])
+            hint = f" Next game: {upcoming_after[0][1]}" if upcoming_after else ""
+            result = f"No {team_name} game on {target_date.strftime('%A, %b %d')}.{hint}"
+            _SPORTS_CACHE[cache_key] = (time.monotonic(), result)
+            return {"league": league, "source": "ESPN", "summary": result, "result": result}
+
+        if intent == "next_game":
+            upcoming_after = [(dt_local, txt) for txt, dt_local, tag in parsed if dt_local and tag == "UPCOMING" and dt_local >= now_local - timedelta(hours=4)]
+            upcoming_after.sort(key=lambda x: x[0])
+            if upcoming_after:
+                result = upcoming_after[0][1]
+                _SPORTS_CACHE[cache_key] = (time.monotonic(), result)
+                return {"league": league, "source": "ESPN", "summary": result, "result": result}
+
+        past = [(dt_local, txt) for txt, dt_local, tag in parsed if dt_local and tag == "FINAL"]
+        past.sort(key=lambda x: x[0], reverse=True)
+        if intent == "last_week":
+            recent = [txt for dt_local, txt in past if dt_local >= now_local - timedelta(days=10)]
+            if recent:
+                result = " | ".join(recent[:2])
+                _SPORTS_CACHE[cache_key] = (time.monotonic(), result)
+                return {"league": league, "source": "ESPN", "summary": result, "result": result}
+        if past:
+            result = past[0][1]
+            _SPORTS_CACHE[cache_key] = (time.monotonic(), result)
+            return {"league": league, "source": "ESPN", "summary": result, "result": result}
+
+        api_fb = await _fetch_api_sports_nfl_fallback(team_name, intent, now_local)
+        if api_fb:
+            _SPORTS_CACHE[cache_key] = (time.monotonic(), api_fb)
+            return {"league": league, "source": "API-SPORTS", "summary": api_fb, "result": api_fb}
+
+    dates_to_check = (
+        [(now_local - timedelta(days=1)).strftime("%Y%m%d")]
+        if intent == "yesterday"
+        else ([(now_local + timedelta(days=1)).strftime("%Y%m%d")] if intent == "tomorrow" else [now_local.strftime("%Y%m%d")])
+    )
     collected: List[str] = []
     for d_str in dates_to_check:
         data = await _get_json(f"https://site.api.espn.com/apis/site/v2/sports/{sport}/{league}/scoreboard", params={"dates": d_str})
         events = (data or {}).get("events") if isinstance(data, dict) else None
         if isinstance(events, list):
             for ev in events:
-                collected.append(_format_espn_event(ev))
-
-    if not collected and league == "nfl":
-        iso_d = (now_local - timedelta(days=1)).strftime("%Y-%m-%d") if "yesterday" in q_low else now_local.strftime("%Y-%m-%d")
-        collected = await _fetch_api_sports_nfl_fallback(iso_d)
-
+                collected.append(_format_espn_event(ev, req.tz_name)[0])
     if collected:
-        if "today" in q_low and "upcoming" not in q_low:
-            finals_or_live = [c for c in collected if c.startswith("[FINAL") or c.startswith("[LIVE")]
-            ordered = finals_or_live + [c for c in collected if c not in finals_or_live]
-        else:
-            ordered = collected
-        summary = f"{league.upper()} scores:\n" + "\n".join(f"- {ln}" for ln in ordered[:10])
-        return {"league": league, "source": "ESPN", "scores": ordered[:10], "summary": summary, "result": summary}
+        summary = f"{league.upper()} scores:
+" + "
+".join(f"- {ln}" for ln in collected[:10])
+        _SPORTS_CACHE[cache_key] = (time.monotonic(), summary)
+        return {"league": league, "source": "ESPN", "scores": collected[:10], "summary": summary, "result": summary}
 
-    fb = await search_chain(f"{team_match or league} scores {q_low}", limit=4)
+    fb = await search_chain(f"{team_name or league} scores {req.query}", limit=4)
     if fb:
-        summary = "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)
+        summary = "
+".join(f"- {r['title']}: {r['snippet']}" for r in fb)
         return {"league": league, "source": fb[0]["source"], "summary": summary, "result": summary}
 
-    msg = f"No {league.upper()} scores found for that timeframe."
+    msg = f"No {league.upper()} scores or schedule found for that timeframe."
     return {"league": league, "summary": msg, "result": msg}
 
 
@@ -1430,7 +1532,8 @@ async def get_price(
         search_q = f"{item} current price USD"
     hits = await search_chain(search_q, limit=5)
     if hits:
-        summary = "\n".join(f"- {h['title']}: {h['snippet']}" for h in hits[:4])
+        summary = "
+".join(f"- {h['title']}: {h['snippet']}" for h in hits[:4])
         return {"item": item, "source": hits[0]["source"], "results": hits, "summary": summary, "result": summary}
     msg = f"Couldn't find current pricing for '{item}' right now."
     return {"item": item, "summary": msg, "result": msg}
@@ -1453,7 +1556,7 @@ def _detect_pair(query: str, base: Optional[str], quote: Optional[str]) -> Tuple
     ql = (query or "").lower()
     found: List[str] = []
     for word, code in CURRENCY_WORDS.items():
-        if re.search(rf"\b{re.escape(word)}\b", ql) and code not in found:
+        if re.search(rf"{re.escape(word)}", ql) and code not in found:
             found.append(code)
     if len(found) >= 2:
         return found[0], found[1]
@@ -1499,7 +1602,9 @@ async def get_holidays(
     data = await _get_json(f"https://nagerholidays.com/api/v4/Holidays/{country}/{year}")
     if isinstance(data, list) and data:
         holidays = [{"date": h.get("date"), "name": h.get("name"), "types": h.get("holidayTypes", [])} for h in data]
-        summary = f"{country} holidays in {year}:\n" + "\n".join(f"- {h['date']}: {h['name']}" for h in holidays[:12])
+        summary = f"{country} holidays in {year}:
+" + "
+".join(f"- {h['date']}: {h['name']}" for h in holidays[:12])
         return {"country": country, "year": year, "source": "Nager.Date v4", "holidays": holidays, "summary": summary, "result": summary}
     msg = f"No holiday dates found for {country} in {year}."
     return {"country": country, "year": year, "holidays": [], "summary": msg, "result": msg}
@@ -1528,11 +1633,14 @@ async def get_earthquakes(
             props = feat.get("properties", {})
             geom = feat.get("geometry", {}).get("coordinates", [None, None, None])
             quakes.append({"magnitude": props.get("mag"), "place": props.get("place", "Unknown location"), "time": _format_ts(props.get("time"), req.tz_name or "America/Los_Angeles"), "depth_km": geom[2] if len(geom) >= 3 else None})
-        summary = "Recent earthquakes:\n" + "\n".join(f"- M{q['magnitude']} — {q['place']} ({q['time']})" for q in quakes)
+        summary = "Recent earthquakes:
+" + "
+".join(f"- M{q['magnitude']} — {q['place']} ({q['time']})" for q in quakes)
         return {"source": "USGS", "earthquakes": quakes, "summary": summary, "result": summary}
     fb = await search_chain(f"recent earthquakes {req.location or req.query or 'worldwide'}", limit=4)
     if fb:
-        summary = "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)
+        summary = "
+".join(f"- {r['title']}: {r['snippet']}" for r in fb)
         return {"source": fb[0]["source"], "results": fb, "summary": summary, "result": summary}
     msg = "No recent quakes matched that."
     return {"earthquakes": [], "summary": msg, "result": msg}
@@ -1584,7 +1692,8 @@ async def lookup_business(
         parts.append(f"Email: {', '.join(found_emails[:3])}")
     if website:
         parts.append(f"Website: {website}")
-    summary = "\n".join(parts)
+    summary = "
+".join(parts)
     return {"query": target, "address": address, "phone": phone, "emails": found_emails[:3], "summary": summary, "result": summary}
 
 
@@ -1607,24 +1716,26 @@ async def lookup_media(
         mb = await _get_json("https://musicbrainz.org/ws/2/release-group", params={"query": q, "fmt": "json", "limit": 5})
         if isinstance(mb, dict) and isinstance(mb.get("release-groups"), list) and mb["release-groups"]:
             lines = [f"- {rg.get('title', '')} ({rg.get('first-release-date') or 'n/a'}) by {', '.join(ac.get('name', '') for ac in rg.get('artist-credit', []) if isinstance(ac, dict) and ac.get('name')) or q}" for rg in mb["release-groups"][:5]]
-            summary = "\n".join(lines)
+            summary = "
+".join(lines)
             return {"source": "MusicBrainz", "summary": summary, "result": summary}
     if is_movie and TMDB_API_KEY:
-        cleaned_q = re.sub(r"\b(movie|film|who is the actress in|who played|character)\b", "", q, flags=re.I).strip() or q
+        cleaned_q = re.sub(r"(movie|film|who is the actress in|who played|character)", "", q, flags=re.I).strip() or q
         tmdb = await _get_json("https://api.themoviedb.org/3/search/movie", params={"api_key": TMDB_API_KEY, "query": cleaned_q})
         if isinstance(tmdb, dict) and isinstance(tmdb.get("results"), list) and tmdb["results"]:
             m0 = tmdb["results"][0]
             summary = f"{m0.get('title')} ({m0.get('release_date', '')[:4]}): {m0.get('overview', '')}"
             return {"source": "TMDB", "summary": summary, "result": summary}
     if is_movie and OMDB_API_KEY:
-        cleaned_q = re.sub(r"\b(movie|film|who is the actress in|who played|character)\b", "", q, flags=re.I).strip() or q
+        cleaned_q = re.sub(r"(movie|film|who is the actress in|who played|character)", "", q, flags=re.I).strip() or q
         omdb = await _get_json("https://www.omdbapi.com/", params={"apikey": OMDB_API_KEY, "t": cleaned_q})
         if isinstance(omdb, dict) and omdb.get("Response") == "True":
             summary = f"{omdb.get('Title')} ({omdb.get('Year')}): {omdb.get('Plot', '')}"
             return {"source": "OMDb", "summary": summary, "result": summary}
     fb = await search_chain(q, limit=4)
     if fb:
-        summary = "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)
+        summary = "
+".join(f"- {r['title']}: {r['snippet']}" for r in fb)
         return {"source": fb[0]["source"], "summary": summary, "result": summary}
     msg = f"Couldn't find media info for '{q}'."
     return {"summary": msg, "result": msg}
@@ -1665,7 +1776,7 @@ async def get_distance(
     _verify_api_key(x_api_key)
     origin, dest = (req.origin or "").strip(), (req.destination or "").strip()
     if not origin or not dest:
-        m = re.search(r"(?:from|between)\s+(.+?)\s+(?:to|and)\s+(.+?)(?:\?|$|by\b)", req.query or "", flags=re.I)
+        m = re.search(r"(?:from|between)\s+(.+?)\s+(?:to|and)\s+(.+?)(?:\?|$|by)", req.query or "", flags=re.I)
         if m:
             origin, dest = m.group(1).strip(), m.group(2).strip()
     if not origin or not dest:
@@ -1685,7 +1796,8 @@ async def get_distance(
         return {"summary": msg, "result": msg}
     fb = await search_chain(f"distance and travel time from {origin} to {dest}", limit=3)
     if fb:
-        summary = "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)
+        summary = "
+".join(f"- {r['title']}: {r['snippet']}" for r in fb)
         return {"summary": summary, "result": summary}
     msg = f"Couldn't figure out the distance between {origin} and {dest}."
     return {"summary": msg, "result": msg}
@@ -1705,7 +1817,7 @@ async def lookup_medication(
         return {"summary": msg, "result": msg}
     cleaned = (
         re.sub(
-            r"\b(medication|drug|medicine|pill|side effects|dosage|uses|for|what is)\b",
+            r"(medication|drug|medicine|pill|side effects|dosage|uses|for|what is)",
             "",
             drug,
             flags=re.I,
@@ -1736,7 +1848,8 @@ async def lookup_medication(
         return {"source": "openFDA", "summary": summary, "result": summary}
     fb = await search_chain(f"{cleaned} medication uses side effects", limit=3)
     if fb:
-        summary = "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)
+        summary = "
+".join(f"- {r['title']}: {r['snippet']}" for r in fb)
         return {"source": fb[0]["source"], "summary": summary, "result": summary}
     msg = f"No label info turned up for '{cleaned}'."
     return {"summary": msg, "result": msg}

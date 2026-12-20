@@ -8,6 +8,10 @@ primary_region = 'iad'
 [processes]
   app = 'python tool_server.py'
 
+[mounts]
+  source = 'usage_data'
+  destination = '/data'
+
 [http_service]
   internal_port = 8000
   force_https = true

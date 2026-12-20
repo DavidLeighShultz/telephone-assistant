@@ -191,6 +191,25 @@ def _save_usage(data: Dict[str, Any]) -> None:
         pass
 
 
+def _normalize_tracker_usage(raw_usage: Any) -> Dict[str, Any]:
+    data = raw_usage if isinstance(raw_usage, dict) else {}
+    month = data.get("month") or _now_local().strftime("%Y-%m")
+    used_minutes = float(data.get("used_minutes", data.get("total_minutes", 0.0)) or 0.0)
+    limit_minutes = float(data.get("limit_minutes", data.get("monthly_limit_minutes", 0.0)) or 0.0)
+    remaining_minutes = data.get("remaining_minutes")
+    if remaining_minutes is None:
+        remaining_minutes = max(0.0, limit_minutes - used_minutes) if limit_minutes else 0.0
+    else:
+        remaining_minutes = float(remaining_minutes)
+    return {
+        **data,
+        "month": month,
+        "used_minutes": round(used_minutes, 2),
+        "limit_minutes": round(limit_minutes, 2),
+        "remaining_minutes": round(remaining_minutes, 2),
+    }
+
+
 async def _get_json(
     url: str,
     params: Optional[Dict[str, Any]] = None,
@@ -514,7 +533,7 @@ async def log_call(
 ) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
     mins = max(0.0, float(req.minutes or 0.0))
-    tracker_usage = tracker_add_minutes(mins)
+    tracker_usage = _normalize_tracker_usage(tracker_add_minutes(mins))
     usage = _load_usage()
     usage["total_calls"] = int(usage["total_calls"]) + 1
     usage["total_minutes"] = tracker_usage["used_minutes"]
@@ -534,7 +553,7 @@ async def log_call(
 @app.post("/tools/get_usage")
 async def get_usage(x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
-    tracker_usage = tracker_get_usage()
+    tracker_usage = _normalize_tracker_usage(tracker_get_usage())
     usage = _load_usage()
     msg = (
         f"For {tracker_usage['month']}, you have used {tracker_usage['used_minutes']} minutes "

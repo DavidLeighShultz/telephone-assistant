@@ -31,7 +31,7 @@ API_SPORTS_KEY = os.getenv("API_SPORTS_KEY", "").strip()
 TMDB_API_KEY = os.getenv("TMDB_API_KEY", "").strip()
 OMDB_API_KEY = os.getenv("OMDB_API_KEY", "").strip()
 
-USER_AGENT = "ZeroCostVoiceAssistant/2.2 (contact@example.com)"
+USER_AGENT = "ZeroCostVoiceAssistant/2.3 (contact@example.com)"
 BROWSER_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -309,7 +309,7 @@ def _parse_rss_items(xml_text: str, limit: int = 5) -> List[Dict[str, str]]:
 
 
 # ==============================================================================
-# 0. QUOTE (WITH WEEKEND-SAFE GOLD/COMMODITIES), USAGE & EMAIL/SMS STUBS
+# 0. QUOTE (WITH DAY HIGH/LOW & WEEKEND-SAFE GOLD/COMMODITIES), USAGE & STUBS
 # ==============================================================================
 SYMBOL_ALIASES: Dict[str, str] = {
     "GOLD": "GC=F",
@@ -327,6 +327,7 @@ SYMBOL_ALIASES: Dict[str, str] = {
     "TESLA": "TSLA",
     "THE METALS COMPANY": "TMC",
     "METALS COMPANY": "TMC",
+    "NVIDIA": "NVDA",
 }
 
 COMPANY_TICKER_ALIASES: Dict[str, str] = {
@@ -410,12 +411,15 @@ async def get_quote(
             price = float(data["c"])
             change = data.get("d")
             pct = data.get("dp")
+            day_high = data.get("h")
+            day_low = data.get("l")
             msg = f"{display_name} is at ${price:,.2f}"
             if change is not None and pct is not None:
                 msg += f" ({float(change):+.2f}, {float(pct):+.2f}%)"
+            if day_high is not None and day_low is not None:
+                msg += f", day high ${float(day_high):,.2f}, day low ${float(day_low):,.2f}"
             return {"result": msg + "."}
 
-    # Use 5d range so weekends/holidays still return Friday's last traded/close price
     yahoo = await _get_json(
         f"https://query1.finance.yahoo.com/v8/finance/chart/{quote_plus(sym)}",
         params={"interval": "1d", "range": "5d"},
@@ -426,19 +430,39 @@ async def get_quote(
         if results:
             meta = results[0].get("meta", {})
             price = meta.get("regularMarketPrice")
+            day_high = meta.get("regularMarketDayHigh")
+            day_low = meta.get("regularMarketDayLow")
             market_time = meta.get("regularMarketTime")
             prev = meta.get("chartPreviousClose") or meta.get("previousClose")
 
-            # Fallback to last non-null close from 5-day series if regularMarketPrice is absent
+            quote_series = ((results[0].get("indicators") or {}).get("quote") or [{}])[0]
+            closes = quote_series.get("close") or []
+            highs = quote_series.get("high") or []
+            lows = quote_series.get("low") or []
+            timestamps = results[0].get("timestamp") or []
+
             if price is None:
-                closes = ((results[0].get("indicators") or {}).get("quote") or [{}])[0].get("close") or []
-                timestamps = results[0].get("timestamp") or []
                 for idx in range(len(closes) - 1, -1, -1):
                     if closes[idx] is not None:
                         price = closes[idx]
                         if idx < len(timestamps):
                             market_time = timestamps[idx]
+                        if day_high is None and idx < len(highs) and highs[idx] is not None:
+                            day_high = highs[idx]
+                        if day_low is None and idx < len(lows) and lows[idx] is not None:
+                            day_low = lows[idx]
                         break
+            else:
+                if day_high is None:
+                    for val in reversed(highs):
+                        if val is not None:
+                            day_high = val
+                            break
+                if day_low is None:
+                    for val in reversed(lows):
+                        if val is not None:
+                            day_low = val
+                            break
 
             if price is not None:
                 msg = f"{display_name} last traded at ${float(price):,.2f}"
@@ -446,11 +470,13 @@ async def get_quote(
                     diff = float(price) - float(prev)
                     pct = (diff / float(prev)) * 100.0 if float(prev) else 0.0
                     msg += f" ({diff:+,.2f}, {pct:+.2f}%)"
+                if day_high is not None and day_low is not None:
+                    msg += f", day high ${float(day_high):,.2f}, day low ${float(day_low):,.2f}"
                 if market_time:
                     msg += f" as of {_format_ts(market_time)}"
                 return {"result": msg + "."}
 
-    fb = await search_chain(f"{raw_sym} last closing price USD", limit=2)
+    fb = await search_chain(f"{raw_sym} last closing price high low USD", limit=2)
     if fb:
         return {"result": f"{fb[0]['title']}: {fb[0]['snippet']}"}
 
@@ -524,7 +550,170 @@ async def read_sms(
 
 
 # ==============================================================================
-# 1. TIME & TIMEZONE
+# 1. MULTI-SOURCE WEATHER (/tools/get_weather)
+#    Open-Meteo -> NWS (api.weather.gov) -> wttr.in -> OpenWeatherMap
+# ==============================================================================
+WMO_WEATHER_CODES: Dict[int, str] = {
+    0: "clear",
+    1: "mostly clear",
+    2: "partly cloudy",
+    3: "overcast",
+    45: "foggy",
+    48: "freezing fog",
+    51: "light drizzle",
+    53: "drizzle",
+    55: "heavy drizzle",
+    61: "light rain",
+    63: "rain",
+    65: "heavy rain",
+    71: "light snow",
+    73: "snow",
+    75: "heavy snow",
+    80: "light showers",
+    81: "showers",
+    82: "heavy showers",
+    95: "thunderstorms",
+    96: "thunderstorms with hail",
+    99: "severe thunderstorms with hail",
+}
+
+
+def _deg_to_compass(deg: Optional[float]) -> str:
+    if deg is None:
+        return ""
+    dirs = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
+    idx = int((float(deg) + 22.5) // 45) % 8
+    return dirs[idx]
+
+
+@app.post("/tools/get_weather")
+async def get_weather(
+    req: QueryRequest, x_api_key: Optional[str] = Header(default=None)
+) -> Dict[str, Any]:
+    _verify_api_key(x_api_key)
+    loc = (req.location or req.query or "").strip()
+    if not loc:
+        msg = "Tell me which city or location you want the weather for."
+        return {"summary": msg, "result": msg}
+
+    geo = await _geocode_city(loc)
+    lat: Optional[float] = geo[0] if geo else None
+    lon: Optional[float] = geo[1] if geo else None
+
+    # Primary: Open-Meteo (global, no API key)
+    if lat is not None and lon is not None:
+        om = await _get_json(
+            "https://api.open-meteo.com/v1/forecast",
+            params={
+                "latitude": lat,
+                "longitude": lon,
+                "current": "temperature_2m,relative_humidity_2m,precipitation,rain,snowfall,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m",
+                "temperature_unit": "fahrenheit",
+                "wind_speed_unit": "mph",
+                "precipitation_unit": "inch",
+                "timezone": "auto",
+            },
+        )
+        if isinstance(om, dict) and isinstance(om.get("current"), dict):
+            cur = om["current"]
+            temp = cur.get("temperature_2m")
+            if temp is not None:
+                cond = WMO_WEATHER_CODES.get(int(cur.get("weather_code", 0)), "mixed conditions")
+                w_spd = cur.get("wind_speed_10m")
+                w_dir = _deg_to_compass(cur.get("wind_direction_10m"))
+                w_gst = cur.get("wind_gusts_10m")
+                precip = cur.get("precipitation", 0.0)
+                hum = cur.get("relative_humidity_2m")
+                parts = [f"In {loc}, it's {round(float(temp))}°F and {cond}"]
+                if w_spd is not None:
+                    wind_txt = f"wind {w_dir} at {round(float(w_spd))} mph" if w_dir else f"wind {round(float(w_spd))} mph"
+                    if w_gst is not None and float(w_gst) > float(w_spd) + 3:
+                        wind_txt += f" (gusts {round(float(w_gst))} mph)"
+                    parts.append(wind_txt)
+                if precip is not None and float(precip) > 0:
+                    parts.append(f"precipitation {float(precip):.2f} in")
+                else:
+                    parts.append("no precipitation")
+                if hum is not None:
+                    parts.append(f"humidity {round(float(hum))}%")
+                msg = ", ".join(parts) + "."
+                return {"source": "Open-Meteo", "location": loc, "summary": msg, "result": msg}
+
+    # Backup 1: National Weather Service (api.weather.gov — U.S. only, no API key)
+    if lat is not None and lon is not None:
+        pts = await _get_json(f"https://api.weather.gov/points/{lat:.4f},{lon:.4f}")
+        hourly_url = ((pts or {}).get("properties") or {}).get("forecastHourly") if isinstance(pts, dict) else None
+        if hourly_url:
+            hr = await _get_json(hourly_url)
+            periods = ((hr or {}).get("properties") or {}).get("periods") or []
+            if periods:
+                p0 = periods[0]
+                temp = p0.get("temperature")
+                unit = p0.get("temperatureUnit", "F")
+                cond = p0.get("shortForecast", "")
+                w_spd = p0.get("windSpeed", "")
+                w_dir = p0.get("windDirection", "")
+                pop = ((p0.get("probabilityOfPrecipitation") or {}).get("value"))
+                parts = [f"In {loc}, it's {temp}°{unit} and {cond.lower()}"]
+                if w_spd:
+                    parts.append(f"wind {w_dir} {w_spd}".strip())
+                if pop is not None:
+                    parts.append(f"{pop}% chance of precipitation")
+                msg = ", ".join(parts) + "."
+                return {"source": "NWS", "location": loc, "summary": msg, "result": msg}
+
+    # Backup 2: wttr.in JSON (global, single call, no geocoding needed)
+    wttr = await _get_json(f"https://wttr.in/{quote_plus(loc)}", params={"format": "j1"})
+    if isinstance(wttr, dict) and isinstance(wttr.get("current_condition"), list) and wttr["current_condition"]:
+        cc = wttr["current_condition"][0]
+        temp_f = cc.get("temp_F")
+        desc = ((cc.get("weatherDesc") or [{}])[0]).get("value", "")
+        w_mph = cc.get("windspeedMiles")
+        w_dir = cc.get("winddir16Point", "")
+        precip_in = cc.get("precipInches", "0")
+        if temp_f is not None:
+            parts = [f"In {loc}, it's {temp_f}°F and {desc.lower()}"]
+            if w_mph is not None:
+                parts.append(f"wind {w_dir} at {w_mph} mph".strip())
+            if precip_in and float(precip_in) > 0:
+                parts.append(f"precipitation {precip_in} in")
+            else:
+                parts.append("no precipitation")
+            msg = ", ".join(parts) + "."
+            return {"source": "wttr.in", "location": loc, "summary": msg, "result": msg}
+
+    # Backup 3: OpenWeatherMap (active automatically when OPENWEATHER_API_KEY is set)
+    if OPENWEATHER_API_KEY:
+        owm = await _get_json(
+            "https://api.openweathermap.org/data/2.5/weather",
+            params={"q": loc, "appid": OPENWEATHER_API_KEY, "units": "imperial"},
+        )
+        if isinstance(owm, dict) and isinstance(owm.get("main"), dict) and owm["main"].get("temp") is not None:
+            temp = owm["main"]["temp"]
+            hum = owm["main"].get("humidity")
+            cond = ((owm.get("weather") or [{}])[0]).get("description", "")
+            wind = owm.get("wind") or {}
+            w_spd = wind.get("speed")
+            w_dir = _deg_to_compass(wind.get("deg"))
+            rain = (owm.get("rain") or {}).get("1h")
+            parts = [f"In {loc}, it's {round(float(temp))}°F and {cond}"]
+            if w_spd is not None:
+                parts.append(f"wind {w_dir} at {round(float(w_spd))} mph".strip())
+            if rain:
+                parts.append(f"rain {rain} mm/h")
+            else:
+                parts.append("no precipitation")
+            if hum is not None:
+                parts.append(f"humidity {hum}%")
+            msg = ", ".join(parts) + "."
+            return {"source": "OpenWeatherMap", "location": loc, "summary": msg, "result": msg}
+
+    msg = f"Couldn't pull current weather for {loc} right now."
+    return {"location": loc, "summary": msg, "result": msg}
+
+
+# ==============================================================================
+# 2. TIME & TIMEZONE
 # ==============================================================================
 CITY_TIMEZONES: Dict[str, str] = {
     "los angeles": "America/Los_Angeles",
@@ -606,7 +795,7 @@ async def get_time(
 
 
 # ==============================================================================
-# 2. UNIT CONVERSIONS
+# 3. UNIT CONVERSIONS
 # ==============================================================================
 LENGTH_TO_METERS = {
     "m": 1.0, "meter": 1.0, "meters": 1.0,
@@ -711,7 +900,7 @@ async def convert_units(
 
 
 # ==============================================================================
-# 3. PARALLEL WEB SEARCH (TAVILY / EXA / SERPER / SERPAPI -> DDG / WIKI)
+# 4. PARALLEL WEB SEARCH (TAVILY / EXA / SERPER / SERPAPI -> DDG / WIKI)
 # ==============================================================================
 async def _search_tavily(query: str, limit: int) -> List[Dict[str, str]]:
     if not TAVILY_API_KEY:
@@ -875,7 +1064,7 @@ async def web_search(
 
 
 # ==============================================================================
-# 4. FULL ARTICLE READER (/tools/read_article) — TIERED FALLBACK
+# 5. FULL ARTICLE READER (/tools/read_article) — TIERED FALLBACK
 # ==============================================================================
 OPEN_ACCESS_DOMAINS = (
     "npr.org",
@@ -891,6 +1080,7 @@ OPEN_ACCESS_DOMAINS = (
     "foxnews.com",
     "finance.yahoo.com",
     "benzinga.com",
+    "conservativedailynews.com",
 )
 
 
@@ -944,7 +1134,6 @@ async def read_article(
         msg = "I need the article URL or headline to read the full story."
         return {"summary": msg, "result": msg}
 
-    # Tier 1: Firecrawl (if configured) + Direct browser-header HTML fetch
     if FIRECRAWL_API_KEY:
         fc = await _post_json(
             "https://api.firecrawl.dev/v1/scrape",
@@ -964,12 +1153,10 @@ async def read_article(
         if not _is_likely_paywall_or_thin(extracted):
             return {"url": target_url, "source": "direct_html", "content": extracted, "result": extracted}
 
-    # Tier 2: Jina Reader fallback
     jina_text = await _fetch_jina_reader(target_url)
     if not _is_likely_paywall_or_thin(jina_text):
         return {"url": target_url, "source": "jina_reader", "content": jina_text, "result": jina_text}
 
-    # Tier 3: Search open-access news feeds for the same headline/query
     headline_q = query or target_url.split("/")[-1].replace("-", " ")
     site_filter = " OR ".join(f"site:{d}" for d in ("npr.org", "bbc.com", "cnbc.com", "axios.com", "politico.com", "theguardian.com"))
     gn_url = f"https://news.google.com/rss/search?q={quote_plus(f'{headline_q} ({site_filter})')}&hl=en-US&gl=US&ceid=US:en"
@@ -998,7 +1185,7 @@ async def read_article(
 
 
 # ==============================================================================
-# 5. NEWS CHAIN (MARKETS, STOCKS, POTUS SCHEDULE, POLITICS & GENERAL)
+# 6. NEWS CHAIN (MARKETS, STOCKS, CURRENT-DATE POTUS SCHEDULE, POLITICS)
 # ==============================================================================
 MARKET_NEWS_FEEDS = [
     ("CNBC Top News", "https://www.cnbc.com/id/100003114/device/rss/rss.html"),
@@ -1030,6 +1217,24 @@ SPACE_NEWS_FEEDS = [
 
 
 async def _fetch_potus_schedule() -> Optional[Dict[str, Any]]:
+    now_et = _now_local("America/New_York")
+    date_str = f"{now_et.strftime('%B')} {now_et.day}, {now_et.year}"
+
+    # Tier 1: Search explicitly for today's date on Conservative Daily News / Roll Call
+    dated_q = f'"President Donald Trump" schedule "{date_str}" (site:conservativedailynews.com OR site:rollcall.com)'
+    hits = await search_chain(dated_q, limit=3)
+    if hits and hits[0].get("url"):
+        top_url = hits[0]["url"]
+        html = await _get_text(top_url, headers=BROWSER_HEADERS, timeout=ARTICLE_TIMEOUT_SEC)
+        text = _extract_article_text(html or "", max_chars=2500)
+        if _is_likely_paywall_or_thin(text):
+            text = await _fetch_jina_reader(top_url)
+        if text and len(text.strip()) >= 80:
+            return {"category": "politics", "source": hits[0]["source"], "url": top_url, "date": date_str, "summary": text, "result": text}
+        snippet_summary = "\n".join(f"- {h['title']}: {h['snippet']}" for h in hits)
+        return {"category": "politics", "source": hits[0]["source"], "date": date_str, "summary": snippet_summary, "result": snippet_summary}
+
+    # Tier 2: Kadoa POTUS Schedule fallback
     kadoa_url = "https://www.kadoa.com/potus/schedule"
     html = await _get_text(kadoa_url, headers=BROWSER_HEADERS, timeout=ARTICLE_TIMEOUT_SEC)
     text = _extract_article_text(html or "", max_chars=2500)
@@ -1038,7 +1243,8 @@ async def _fetch_potus_schedule() -> Optional[Dict[str, Any]]:
     if text and len(text.strip()) >= 80:
         return {"category": "politics", "source": "Kadoa POTUS Schedule", "url": kadoa_url, "summary": text, "result": text}
 
-    fb = await search_chain("President Trump daily public schedule Roll Call Factbase", limit=3)
+    # Tier 3: General current-date search
+    fb = await search_chain(f"President Trump daily public schedule {date_str}", limit=3)
     if fb:
         summary = "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)
         return {"category": "politics", "source": fb[0]["source"], "summary": summary, "result": summary}
@@ -1075,7 +1281,6 @@ async def get_news(
     cat = (req.category or "").strip().lower()
     loc = (req.location or "").strip()
 
-    # Dedicated path for President Trump's public schedule
     if "schedule" in ql and any(k in ql for k in ("trump", "president", "potus", "white house")):
         sched = await _fetch_potus_schedule()
         if sched:
@@ -1089,7 +1294,7 @@ async def get_news(
             for k in (
                 "stock", "stocks", "ticker", "market", "wall street", "nasdaq", "dow", "s&p",
                 "earnings", "fed", "inflation", "treasury", "yield", "bond", "finance",
-                "tesla", "metals company", "tsla", "tmc",
+                "tesla", "metals company", "tsla", "tmc", "nvidia", "nvda",
             )
         ):
             cat = "markets"
@@ -1106,7 +1311,6 @@ async def get_news(
         else:
             cat = "general"
 
-    # Stock-specific news: resolve company name or ticker -> Yahoo Finance RSS + open-access Google News RSS
     if cat == "markets" and q:
         sym = await _resolve_ticker(q)
         if sym:
@@ -1192,7 +1396,7 @@ async def get_news(
 
 
 # ==============================================================================
-# 6. DAILY SPORTS SCORES (/tools/get_sports_scores)
+# 7. DAILY SPORTS SCORES (/tools/get_sports_scores)
 # ==============================================================================
 ESPN_LEAGUES: Dict[str, Tuple[str, str]] = {
     "nfl": ("football", "nfl"),
@@ -1258,7 +1462,7 @@ async def get_sports_scores(
 
 
 # ==============================================================================
-# 7. MULTI-SOURCE PRICING (/tools/get_price)
+# 8. MULTI-SOURCE PRICING (/tools/get_price)
 # ==============================================================================
 @app.post("/tools/get_price")
 async def get_price(
@@ -1288,7 +1492,7 @@ async def get_price(
 
 
 # ==============================================================================
-# 8. CURRENCY EXCHANGE RATES
+# 9. CURRENCY EXCHANGE RATES
 # ==============================================================================
 CURRENCY_WORDS = {
     "dollar": "USD", "usd": "USD", "us dollar": "USD",
@@ -1346,7 +1550,7 @@ async def get_fx(
 
 
 # ==============================================================================
-# 9. HOLIDAY CALENDAR DATES
+# 10. HOLIDAY CALENDAR DATES
 # ==============================================================================
 @app.post("/tools/get_holidays")
 async def get_holidays(
@@ -1365,7 +1569,7 @@ async def get_holidays(
 
 
 # ==============================================================================
-# 10. EARTHQUAKES
+# 11. EARTHQUAKES
 # ==============================================================================
 @app.post("/tools/get_earthquakes")
 async def get_earthquakes(
@@ -1415,7 +1619,7 @@ async def get_earthquakes(
 
 
 # ==============================================================================
-# 11. BUSINESS / AGENCY / COMPANY LOOKUP
+# 12. BUSINESS / AGENCY / COMPANY LOOKUP
 # ==============================================================================
 EMAIL_REGEX = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
 
@@ -1475,7 +1679,7 @@ async def lookup_business(
 
 
 # ==============================================================================
-# 12. MUSIC & MOVIES
+# 13. MUSIC & MOVIES
 # ==============================================================================
 @app.post("/tools/lookup_media")
 async def lookup_media(
@@ -1526,7 +1730,7 @@ async def lookup_media(
 
 
 # ==============================================================================
-# 13. DISTANCE & TRAVEL TIME (PARALLEL GEOCODE + FLIGHT + DRIVING)
+# 14. DISTANCE & TRAVEL TIME (PARALLEL GEOCODE + FLIGHT + DRIVING)
 # ==============================================================================
 def _haversine_miles(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     r_miles = 3958.7613
@@ -1599,7 +1803,7 @@ async def get_distance(
 
 
 # ==============================================================================
-# 14. MEDICATIONS
+# 15. MEDICATIONS
 # ==============================================================================
 @app.post("/tools/lookup_medication")
 async def lookup_medication(
@@ -1646,6 +1850,7 @@ async def health() -> Dict[str, Any]:
         "default_timezone": DEFAULT_TZ_NAME,
         "routes": [
             "/tools/get_quote",
+            "/tools/get_weather",
             "/tools/log_call",
             "/tools/get_usage",
             "/tools/get_time",

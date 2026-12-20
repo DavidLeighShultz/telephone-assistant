@@ -71,9 +71,13 @@ class UsageTracker:
         else:
             dt = dt.astimezone(timezone.utc)
         if dt.month == 12:
-            next_dt = dt.replace(year=dt.year + 1, month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
+            next_dt = dt.replace(
+                year=dt.year + 1, month=1, day=1, hour=0, minute=0, second=0, microsecond=0
+            )
         else:
-            next_dt = dt.replace(month=dt.month + 1, day=1, hour=0, minute=0, second=0, microsecond=0)
+            next_dt = dt.replace(
+                month=dt.month + 1, day=1, hour=0, minute=0, second=0, microsecond=0
+            )
         return next_dt.isoformat()
 
     def log_call(self, minutes: float, now: Optional[datetime] = None) -> Dict[str, Any]:
@@ -150,3 +154,28 @@ class UsageTracker:
             "warning": warning_message,
             "mid_call_warning_supported": False,
         }
+
+
+_DEFAULT_TRACKER: Optional[UsageTracker] = None
+
+
+def _get_tracker() -> UsageTracker:
+    global _DEFAULT_TRACKER
+    if _DEFAULT_TRACKER is None:
+        _DEFAULT_TRACKER = UsageTracker()
+    return _DEFAULT_TRACKER
+
+
+def add_minutes(minutes: float, now: Optional[datetime] = None) -> Dict[str, Any]:
+    """Module-level helper expected by tool_server.py to log call minutes."""
+    return _get_tracker().log_call(minutes=minutes, now=now)
+
+
+def get_usage(now: Optional[datetime] = None) -> Dict[str, Any]:
+    """Module-level helper expected by tool_server.py to fetch current usage."""
+    return _get_tracker().get_usage(now=now)
+
+
+def log_call(minutes: float, now: Optional[datetime] = None) -> Dict[str, Any]:
+    """Alias for add_minutes / UsageTracker.log_call."""
+    return add_minutes(minutes=minutes, now=now)

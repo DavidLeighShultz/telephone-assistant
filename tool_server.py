@@ -1031,6 +1031,11 @@ MARKET_NEWS_FEEDS = [
     ("MarketWatch Top Stories", "https://feeds.content.dowjones.io/public/rss/mw_topstories"),
     ("Federal Reserve Press", "https://www.federalreserve.gov/feeds/press_all.xml"),
 ]
+FED_NEWS_FEEDS = [
+    ("Federal Reserve All Press", "https://www.federalreserve.gov/feeds/press_all.xml"),
+    ("Federal Reserve Monetary Policy", "https://www.federalreserve.gov/feeds/press_monetary.xml"),
+    ("Federal Reserve Speeches & Testimony", "https://www.federalreserve.gov/feeds/speeches_and_testimony.xml"),
+]
 POLITICS_NEWS_FEEDS = [
     ("NPR Politics", "https://feeds.npr.org/1014/rss.xml"),
     ("The Guardian US Politics", "https://www.theguardian.com/us-news/us-politics/rss"),
@@ -1145,6 +1150,12 @@ async def get_news(
         sched = await _fetch_potus_schedule(q)
         if sched:
             return sched
+
+    if any(k in ql for k in ("federal reserve", "fomc", "powell", "interest rate", "rate cut", "rate hike", "central bank", "fed ")):
+        src_name, items = await _fetch_feeds_merged(FED_NEWS_FEEDS, per_feed=3, total_limit=6)
+        if items:
+            summary = "\n".join(f"- {i['title']} [{i.get('source', '')}] ({i['link']})" for i in items)
+            return {"category": "fed", "source": src_name, "items": items, "summary": summary, "result": summary}
 
     if not cat:
         if any(k in ql for k in ("spacex", "starship", "nasa", "rocket", "launch", "orbit", "space")):

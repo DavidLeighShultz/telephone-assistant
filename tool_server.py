@@ -1703,9 +1703,62 @@ async def lookup_medication(
     if not drug:
         msg = "Which medication are you asking about?"
         return {"summary": msg, "result": msg}
-    cleaned = re.sub(r"\b(medication|drug|medicine|pill|side effects|dosage|uses|for|what is)\b", "", drug, flags=re.I).strip() or drug
-    fda = await _get_json("https://api.fda.gov/drug/label.json", params={"search": f'openfda.brand_name:"{cleaned}" OR openfda.generic_name:"{cleaned}"', "limit": 1})
+    cleaned = (
+        re.sub(
+            r"\b(medication|drug|medicine|pill|side effects|dosage|uses|for|what is)\b",
+            "",
+            drug,
+            flags=re.I,
+        ).strip()
+        or drug
+    )
+    fda = await _get_json(
+        "https://api.fda.gov/drug/label.json",
+        params={
+            "search": f'openfda.brand_name:"{cleaned}" OR openfda.generic_name:"{cleaned}"',
+            "limit": 1,
+        },
+    )
     if isinstance(fda, dict) and isinstance(fda.get("results"), list) and fda["results"]:
         item = fda["results"][0]
         openfda = item.get("openfda", {})
-        brand = ", ".join(openfda.get("brand_name", [])[:2
+        brand = ", ".join(openfda.get("brand_name", [])[:2]) or cleaned
+        indications = _clean_html(" ".join(item.get("indications_and_usage", [])))[:300]
+        warnings = _clean_html(
+            " ".join(item.get("warnings_and_precautions", item.get("warnings", [])))
+        )[:240]
+        parts = [f"{brand}:"]
+        if indications:
+            parts.append(f"Uses: {indications}")
+        if warnings:
+            parts.append(f"Warnings: {warnings}")
+        summary = " ".join(parts)
+        return {"source": "openFDA", "summary": summary, "result": summary}
+    fb = await search_chain(f"{cleaned} medication uses side effects", limit=3)
+    if fb:
+        summary = "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)
+        return {"source": fb[0]["source"], "summary": summary, "result": summary}
+    msg = f"No label info turned up for '{cleaned}'."
+    return {"summary": msg, "result": msg}
+
+
+@app.get("/health")
+async def health() -> Dict[str, Any]:
+    return {
+        "status": "ok",
+        "default_timezone": DEFAULT_TZ_NAME,
+        "routes": [
+            "/tools/get_quote", "/tools/get_weather", "/tools/log_call", "/tools/get_usage",
+            "/tools/get_time", "/tools/convert_units", "/tools/web_search", "/tools/read_article",
+            "/tools/get_news", "/tools/get_sports_scores", "/tools/get_price", "/tools/get_fx",
+            "/tools/get_holidays", "/tools/get_earthquakes", "/tools/lookup_business",
+            "/tools/lookup_media", "/tools/get_distance", "/tools/lookup_medication",
+        ],
+    }
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    port = int(os.getenv("PORT", "8000"))
+    uvicorn.run(app, host="0.0.0.0", port=port)

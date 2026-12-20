@@ -61,10 +61,11 @@ Style rules:
 - Never say "How may I help you today?" or "How may I assist you today?".
 - Never say the words "web search" or mention internal tools, APIs, servers, or endpoints.
 - Keep answers short and easy to hear on a phone line.
-- For live prices like Bitcoin or stocks, always call get_quote first.
+- For live prices like Bitcoin, gold, or stocks (including day high and low), always call get_quote first.
+- For weather, temperature, wind speed/direction, gusts, or precipitation, always call get_weather.
 - For prices of cars, groceries, electronics, or consumer items, call get_price.
 - For current time or dates, use get_time or the California time above.
-- For recent headlines, call get_news. When asked to read a full story or article, call read_article.
+- For recent headlines or schedules, call get_news. When asked to read a full story or article, call read_article.
 - For daily game or league scores, call get_sports_scores.
 - For general lookups, call web_lookup.
 - For call usage totals, call get_usage.
@@ -108,11 +109,16 @@ class CoraPhoneAgent(Agent):
 
     @function_tool
     async def get_quote(self, context: RunContext, symbol: str) -> str:
-        """Look up a live stock or crypto price such as BTC-USD or AAPL."""
+        """Look up a live or last closing stock, commodity, or crypto price (including day high and low) such as BTC-USD, GC=F, NVDA, or AAPL."""
         normalized = symbol.strip().upper()
         if normalized in ("BTC", "BITCOIN", "BTCUSD", "BTC/USD"):
             normalized = "BTC-USD"
         return await _post_tool("/tools/get_quote", {"symbol": normalized})
+
+    @function_tool
+    async def get_weather(self, context: RunContext, location: str) -> str:
+        """Get current weather including temperature, conditions, wind speed, wind direction, gusts, and precipitation for a city or location."""
+        return await _post_tool("/tools/get_weather", {"location": location, "query": location})
 
     @function_tool
     async def get_price(self, context: RunContext, query: str) -> str:
@@ -131,7 +137,7 @@ class CoraPhoneAgent(Agent):
 
     @function_tool
     async def get_news(self, context: RunContext, query: str = "", category: str = "") -> str:
-        """Get recent news headlines."""
+        """Get recent news headlines or daily public schedules."""
         return await _post_tool("/tools/get_news", {"query": query, "category": category})
 
     @function_tool

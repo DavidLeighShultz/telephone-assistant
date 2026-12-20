@@ -47,6 +47,13 @@ ARTICLE_TIMEOUT_SEC = 4.0
 _http_client: Optional[httpx.AsyncClient] = None
 _SPORTS_CACHE: Dict[str, Tuple[float, str]] = {}
 _SPORTS_CACHE_TTL_SEC = 90.0
+_SPORTS_STALE_TTL_SEC = 43200.0  # 12-hour stale-cache safety net
+
+SPORTS_RSS_FEEDS = [
+    ("ESPN Top Headlines", "https://www.espn.com/espn/rss/news"),
+    ("CBS Sports Headlines", "https://www.cbssports.com/rss/headlines/"),
+    ("Yahoo Sports", "https://sports.yahoo.com/rss/"),
+]
 
 
 @asynccontextmanager
@@ -323,9 +330,6 @@ def _parse_rss_items(xml_text: str, limit: int = 5) -> List[Dict[str, str]]:
     return items
 
 
-# ==============================================================================
-# 0. QUOTE (WITH DAY HIGH/LOW & WEEKEND-SAFE GOLD/COMMODITIES), USAGE & STUBS
-# ==============================================================================
 SYMBOL_ALIASES: Dict[str, str] = {
     "GOLD": "GC=F",
     "GOLD PRICE": "GC=F",
@@ -364,7 +368,7 @@ async def _resolve_ticker(query: str) -> Optional[str]:
     q = (query or "").strip()
     if not q:
         return None
-    ql = re.sub(r"(stock|news|shares|price|latest|about|on|for|today|the latest)", " ", q, flags=re.I)
+    ql = re.sub(r" (stock|news|shares|price|latest|about|on|for|today|the latest) ", " ", q, flags=re.I)
     ql = re.sub(r"\s+", " ", ql).strip().lower()
     if not ql:
         return None
@@ -568,9 +572,6 @@ async def read_sms(
     return {"result": "Texts aren't hooked up yet."}
 
 
-# ==============================================================================
-# 1. MULTI-SOURCE WEATHER (/tools/get_weather)
-# ==============================================================================
 WMO_WEATHER_CODES: Dict[int, str] = {
     0: "clear", 1: "mostly clear", 2: "partly cloudy", 3: "overcast",
     45: "foggy", 48: "freezing fog", 51: "light drizzle", 53: "drizzle",
@@ -711,9 +712,6 @@ async def get_weather(
     return {"location": loc, "summary": msg, "result": msg}
 
 
-# ==============================================================================
-# 2. TIME & TIMEZONE
-# ==============================================================================
 CITY_TIMEZONES: Dict[str, str] = {
     "los angeles": "America/Los_Angeles", "california": "America/Los_Angeles",
     "sacramento": "America/Los_Angeles", "san francisco": "America/Los_Angeles",
@@ -776,9 +774,6 @@ async def get_time(
     }
 
 
-# ==============================================================================
-# 3. UNIT CONVERSIONS
-# ==============================================================================
 LENGTH_TO_METERS = {
     "m": 1.0, "meter": 1.0, "meters": 1.0, "km": 1000.0, "kilometer": 1000.0, "kilometers": 1000.0,
     "cm": 0.01, "centimeter": 0.01, "centimeters": 0.01, "mm": 0.001, "millimeter": 0.001, "millimeters": 0.001,
@@ -846,9 +841,6 @@ async def convert_units(
     return {"value": val, "from_unit": u_from, "to_unit": u_to, "result": summary, "converted": rounded, "summary": summary}
 
 
-# ==============================================================================
-# 4. PARALLEL WEB SEARCH
-# ==============================================================================
 async def _search_tavily(query: str, limit: int) -> List[Dict[str, str]]:
     if not TAVILY_API_KEY:
         return []
@@ -933,9 +925,6 @@ async def web_search(
     return {"results": results, "source": results[0]["source"], "summary": summary, "result": summary}
 
 
-# ==============================================================================
-# 5. FULL ARTICLE READER
-# ==============================================================================
 OPEN_ACCESS_DOMAINS = (
     "npr.org", "bbc.com", "bbc.co.uk", "cnbc.com", "marketwatch.com",
     "federalreserve.gov", "theguardian.com", "axios.com", "politico.com",
@@ -1005,9 +994,6 @@ async def read_article(
     return {"url": target_url, "source": "blocked", "content": "", "result": msg}
 
 
-# ==============================================================================
-# 6. NEWS CHAIN (TODAY / TOMORROW / THIS WEEK POTUS SCHEDULE)
-# ==============================================================================
 MARKET_NEWS_FEEDS = [
     ("CNBC Top News", "https://www.cnbc.com/id/100003114/device/rss/rss.html"),
     ("BBC Business", "https://feeds.bbci.co.uk/news/business/rss.xml"),
@@ -1052,7 +1038,7 @@ def _filter_schedule_for_scope(raw_text: str, query_low: str, today_et: datetime
     for ln in lines:
         low = ln.lower()
         is_day_header = bool(
-            re.match(r"^(today|tomorrow|yesterday)", low)
+            re.match(r"^(today|tomorrow|yesterday) ", low)
             or re.match(r"^(monday|tuesday|wednesday|thursday|friday|saturday|sunday),\s+[a-z]+\s+\d+", low)
         )
         if is_day_header:
@@ -1213,9 +1199,6 @@ async def get_news(
     return {"category": cat, "items": [], "summary": msg, "result": msg}
 
 
-# ==============================================================================
-# 7. SPORTS SCORES & SCHEDULES (ESPN TEAM SCHEDULE + API-SPORTS + CACHE)
-# ==============================================================================
 ESPN_LEAGUES: Dict[str, Tuple[str, str]] = {
     "nfl": ("football", "nfl"),
     "football": ("football", "nfl"),
@@ -1480,18 +1463,42 @@ async def get_sports_scores(
         _SPORTS_CACHE[cache_key] = (time.monotonic(), summary)
         return {"league": league, "source": "ESPN", "scores": collected[:10], "summary": summary, "result": summary}
 
-    fb = await search_chain(f"{team_name or league} scores {req.query}", limit=4)
+    # Free no-key backup #1: Sports RSS feeds (ESPN / CBS Sports / Yahoo Sports)
+    _, rss_items = await _fetch_feeds_merged(SPORTS_RSS_FEEDS, per_feed=5, total_limit=15)
+    if rss_items:
+        match_terms = [t for t in (team_name or req.query or league).lower().split() if len(t) > 2]
+        matched_rss = [
+            it for it in rss_items
+            if any(term in f"{it.get('title', '')} {it.get('summary', '')}".lower() for term in match_terms)
+        ]
+        if matched_rss:
+            summary = "\n".join(f"- {it['title']}: {it.get('summary', '')}" for it in matched_rss[:4])
+            _SPORTS_CACHE[cache_key] = (time.monotonic(), summary)
+            return {"league": league, "source": "Sports RSS", "summary": summary, "result": summary}
+
+    # Free no-key backup #2: Targeted score-aware web search
+    date_hint = now_local.strftime("%B %d %Y")
+    target_label = team_name or req.query or league
+    score_query = (
+        f"{target_label} next game schedule {date_hint}"
+        if intent in ("next_game", "tomorrow")
+        else f"{target_label} final score {date_hint}"
+    )
+    fb = await search_chain(score_query, limit=4)
     if fb:
         summary = "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)
+        _SPORTS_CACHE[cache_key] = (time.monotonic(), summary)
         return {"league": league, "source": fb[0]["source"], "summary": summary, "result": summary}
+
+    # Free no-key backup #3: Stale cache safety net (up to 12 hours)
+    if cached and (time.monotonic() - cached[0]) < _SPORTS_STALE_TTL_SEC:
+        stale_msg = f"(Last cached result) {cached[1]}"
+        return {"league": league, "source": "stale_cache", "summary": stale_msg, "result": stale_msg}
 
     msg = f"No {league.upper()} scores or schedule found for that timeframe."
     return {"league": league, "summary": msg, "result": msg}
 
 
-# ==============================================================================
-# 8. MULTI-SOURCE PRICING
-# ==============================================================================
 @app.post("/tools/get_price")
 async def get_price(
     req: QueryRequest, x_api_key: Optional[str] = Header(default=None)
@@ -1516,9 +1523,6 @@ async def get_price(
     return {"item": item, "summary": msg, "result": msg}
 
 
-# ==============================================================================
-# 9. CURRENCY EXCHANGE RATES
-# ==============================================================================
 CURRENCY_WORDS = {
     "dollar": "USD", "usd": "USD", "us dollar": "USD", "euro": "EUR", "euros": "EUR", "eur": "EUR",
     "yen": "JPY", "japanese yen": "JPY", "jpy": "JPY", "pound": "GBP", "british pound": "GBP", "gbp": "GBP",
@@ -1533,7 +1537,7 @@ def _detect_pair(query: str, base: Optional[str], quote: Optional[str]) -> Tuple
     ql = (query or "").lower()
     found: List[str] = []
     for word, code in CURRENCY_WORDS.items():
-        if re.search(rf"{re.escape(word)}", ql) and code not in found:
+        if re.search(rf" {re.escape(word)} ", ql) and code not in found:
             found.append(code)
     if len(found) >= 2:
         return found[0], found[1]
@@ -1566,9 +1570,6 @@ async def get_fx(
     return {"base": base_code, "quote": quote_code, "summary": msg, "result": msg}
 
 
-# ==============================================================================
-# 10. HOLIDAY CALENDAR DATES
-# ==============================================================================
 @app.post("/tools/get_holidays")
 async def get_holidays(
     req: QueryRequest, x_api_key: Optional[str] = Header(default=None)
@@ -1585,9 +1586,6 @@ async def get_holidays(
     return {"country": country, "year": year, "holidays": [], "summary": msg, "result": msg}
 
 
-# ==============================================================================
-# 11. EARTHQUAKES
-# ==============================================================================
 @app.post("/tools/get_earthquakes")
 async def get_earthquakes(
     req: QueryRequest, x_api_key: Optional[str] = Header(default=None)
@@ -1618,9 +1616,6 @@ async def get_earthquakes(
     return {"earthquakes": [], "summary": msg, "result": msg}
 
 
-# ==============================================================================
-# 12. BUSINESS / AGENCY / COMPANY LOOKUP
-# ==============================================================================
 EMAIL_REGEX = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
 
 
@@ -1668,9 +1663,6 @@ async def lookup_business(
     return {"query": target, "address": address, "phone": phone, "emails": found_emails[:3], "summary": summary, "result": summary}
 
 
-# ==============================================================================
-# 13. MUSIC & MOVIES
-# ==============================================================================
 @app.post("/tools/lookup_media")
 async def lookup_media(
     req: QueryRequest, x_api_key: Optional[str] = Header(default=None)
@@ -1690,14 +1682,14 @@ async def lookup_media(
             summary = "\n".join(lines)
             return {"source": "MusicBrainz", "summary": summary, "result": summary}
     if is_movie and TMDB_API_KEY:
-        cleaned_q = re.sub(r"(movie|film|who is the actress in|who played|character)", "", q, flags=re.I).strip() or q
+        cleaned_q = re.sub(r" (movie|film|who is the actress in|who played|character) ", "", q, flags=re.I).strip() or q
         tmdb = await _get_json("https://api.themoviedb.org/3/search/movie", params={"api_key": TMDB_API_KEY, "query": cleaned_q})
         if isinstance(tmdb, dict) and isinstance(tmdb.get("results"), list) and tmdb["results"]:
             m0 = tmdb["results"][0]
             summary = f"{m0.get('title')} ({m0.get('release_date', '')[:4]}): {m0.get('overview', '')}"
             return {"source": "TMDB", "summary": summary, "result": summary}
     if is_movie and OMDB_API_KEY:
-        cleaned_q = re.sub(r"(movie|film|who is the actress in|who played|character)", "", q, flags=re.I).strip() or q
+        cleaned_q = re.sub(r" (movie|film|who is the actress in|who played|character) ", "", q, flags=re.I).strip() or q
         omdb = await _get_json("https://www.omdbapi.com/", params={"apikey": OMDB_API_KEY, "t": cleaned_q})
         if isinstance(omdb, dict) and omdb.get("Response") == "True":
             summary = f"{omdb.get('Title')} ({omdb.get('Year')}): {omdb.get('Plot', '')}"
@@ -1710,9 +1702,6 @@ async def lookup_media(
     return {"summary": msg, "result": msg}
 
 
-# ==============================================================================
-# 14. DISTANCE & TRAVEL TIME
-# ==============================================================================
 def _haversine_miles(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     r_miles = 3958.7613
     p1, p2 = math.radians(lat1), math.radians(lat2)
@@ -1728,13 +1717,26 @@ def _format_duration(seconds: float) -> str:
 
 
 async def _geocode_city(place: str) -> Optional[Tuple[float, float, str]]:
+    # 1. Primary: Nominatim (OpenStreetMap)
     res = await _get_json("https://nominatim.openstreetmap.org/search", params={"q": place, "format": "jsonv2", "limit": 1})
     if isinstance(res, list) and res:
         top = res[0]
         try:
             return float(top["lat"]), float(top["lon"]), top.get("display_name", place)
         except Exception:
-            return None
+            pass
+    # 2. Free no-key backup: Open-Meteo Geocoding API
+    om_geo = await _get_json(
+        "https://geocoding-api.open-meteo.com/v1/search",
+        params={"name": place, "count": 1, "language": "en", "format": "json"},
+    )
+    if isinstance(om_geo, dict) and isinstance(om_geo.get("results"), list) and om_geo["results"]:
+        top = om_geo["results"][0]
+        try:
+            label = ", ".join(p for p in [top.get("name"), top.get("admin1"), top.get("country")] if p)
+            return float(top["latitude"]), float(top["longitude"]), label or place
+        except Exception:
+            pass
     return None
 
 
@@ -1745,7 +1747,7 @@ async def get_distance(
     _verify_api_key(x_api_key)
     origin, dest = (req.origin or "").strip(), (req.destination or "").strip()
     if not origin or not dest:
-        m = re.search(r"(?:from|between)\s+(.+?)\s+(?:to|and)\s+(.+?)(?:\?|$|by)", req.query or "", flags=re.I)
+        m = re.search(r"(?:from|between)\s+(.+?)\s+(?:to|and)\s+(.+?)(?:\?|$|by )", req.query or "", flags=re.I)
         if m:
             origin, dest = m.group(1).strip(), m.group(2).strip()
     if not origin or not dest:
@@ -1771,9 +1773,6 @@ async def get_distance(
     return {"summary": msg, "result": msg}
 
 
-# ==============================================================================
-# 15. MEDICATIONS
-# ==============================================================================
 @app.post("/tools/lookup_medication")
 async def lookup_medication(
     req: QueryRequest, x_api_key: Optional[str] = Header(default=None)
@@ -1785,7 +1784,7 @@ async def lookup_medication(
         return {"summary": msg, "result": msg}
     cleaned = (
         re.sub(
-            r"(medication|drug|medicine|pill|side effects|dosage|uses|for|what is)",
+            r" (medication|drug|medicine|pill|side effects|dosage|uses|for|what is) ",
             "",
             drug,
             flags=re.I,

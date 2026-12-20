@@ -66,7 +66,7 @@ Style rules:
 - For prices of cars, groceries, electronics, or consumer items, call get_price.
 - For current time or dates, use get_time or the California time above.
 - For recent headlines or schedules, call get_news. When asked to read a full story or article, call read_article.
-- For daily game or league scores, call get_sports_scores.
+- For daily, recent, or past game or league scores, call get_sports_scores.
 - For general lookups, call web_lookup.
 - For call usage totals, call get_usage.
 - For email or texts, say they aren't hooked up yet.
@@ -147,7 +147,7 @@ class CoraPhoneAgent(Agent):
 
     @function_tool
     async def get_sports_scores(self, context: RunContext, league: str = "nfl", query: str = "") -> str:
-        """Get today's live or final sports scores for a league such as NFL, NBA, MLB, NHL, or MLS."""
+        """Get live, final, recent, or past sports scores (including yesterday or last game) for a league such as NFL, NBA, MLB, NHL, or MLS."""
         return await _post_tool("/tools/get_sports_scores", {"league": league, "query": query or league})
 
     @function_tool

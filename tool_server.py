@@ -31,7 +31,7 @@ API_SPORTS_KEY = os.getenv("API_SPORTS_KEY", "").strip()
 TMDB_API_KEY = os.getenv("TMDB_API_KEY", "").strip()
 OMDB_API_KEY = os.getenv("OMDB_API_KEY", "").strip()
 
-USER_AGENT = "ZeroCostVoiceAssistant/2.3 (contact@example.com)"
+USER_AGENT = "ZeroCostVoiceAssistant/2.4 (contact@example.com)"
 BROWSER_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -255,16 +255,28 @@ def _clean_html(text: str) -> str:
 def _extract_article_text(html: str, max_chars: int = 3500) -> str:
     if not html:
         return ""
-    body = re.sub(r"<(script|style|noscript|nav|header|footer|aside)[^>]*>.*?</\1>", " ", html, flags=re.S | re.I)
-    paragraphs = re.findall(r"<p[^>]*>(.*?)</p>", body, flags=re.S | re.I)
-    cleaned_paras = []
-    for p in paragraphs:
-        txt = _clean_html(p)
-        if len(txt) >= 40:
-            cleaned_paras.append(txt)
-    if cleaned_paras:
-        combined = "\n\n".join(cleaned_paras)
-        return combined[:max_chars].strip()
+    body = re.sub(
+        r"<(script|style|noscript|nav|header|footer|aside)[^>]*>.*?</\1>",
+        " ",
+        html,
+        flags=re.S | re.I,
+    )
+    chunks: List[str] = []
+    for match in re.finditer(r"<(h[1-4]|li|tr|p)[^>]*>(.*?)</\1>", body, flags=re.S | re.I):
+        tag = match.group(1).lower()
+        txt = _clean_html(match.group(2))
+        if not txt:
+            continue
+        if tag.startswith("h") and len(txt) >= 4:
+            chunks.append(f"\n## {txt}")
+        elif tag == "li" and len(txt) >= 8:
+            chunks.append(f"- {txt}")
+        elif tag == "tr" and len(txt) >= 10:
+            chunks.append(f"- {txt}")
+        elif tag == "p" and len(txt) >= 25:
+            chunks.append(txt)
+    if chunks:
+        return "\n".join(chunks)[:max_chars].strip()
     return _clean_html(body)[:max_chars].strip()
 
 
@@ -386,7 +398,11 @@ async def get_quote(
     if not raw_sym:
         return {"result": "Need a ticker or crypto symbol for that."}
 
-    display_name = "Gold (COMEX futures)" if raw_sym in ("GOLD", "GOLD PRICE", "SPOT GOLD", "XAU", "XAUUSD", "XAU-USD") else raw_sym
+    display_name = (
+        "Gold (COMEX futures)"
+        if raw_sym in ("GOLD", "GOLD PRICE", "SPOT GOLD", "XAU", "XAUUSD", "XAU-USD")
+        else raw_sym
+    )
     sym = SYMBOL_ALIASES.get(raw_sym, raw_sym)
 
     if sym in ("BTC", "BTC-USD", "BTCUSD", "BITCOIN"):
@@ -551,30 +567,14 @@ async def read_sms(
 
 # ==============================================================================
 # 1. MULTI-SOURCE WEATHER (/tools/get_weather)
-#    Open-Meteo -> NWS (api.weather.gov) -> wttr.in -> OpenWeatherMap
 # ==============================================================================
 WMO_WEATHER_CODES: Dict[int, str] = {
-    0: "clear",
-    1: "mostly clear",
-    2: "partly cloudy",
-    3: "overcast",
-    45: "foggy",
-    48: "freezing fog",
-    51: "light drizzle",
-    53: "drizzle",
-    55: "heavy drizzle",
-    61: "light rain",
-    63: "rain",
-    65: "heavy rain",
-    71: "light snow",
-    73: "snow",
-    75: "heavy snow",
-    80: "light showers",
-    81: "showers",
-    82: "heavy showers",
-    95: "thunderstorms",
-    96: "thunderstorms with hail",
-    99: "severe thunderstorms with hail",
+    0: "clear", 1: "mostly clear", 2: "partly cloudy", 3: "overcast",
+    45: "foggy", 48: "freezing fog", 51: "light drizzle", 53: "drizzle",
+    55: "heavy drizzle", 61: "light rain", 63: "rain", 65: "heavy rain",
+    71: "light snow", 73: "snow", 75: "heavy snow", 80: "light showers",
+    81: "showers", 82: "heavy showers", 95: "thunderstorms",
+    96: "thunderstorms with hail", 99: "severe thunderstorms with hail",
 }
 
 
@@ -600,7 +600,6 @@ async def get_weather(
     lat: Optional[float] = geo[0] if geo else None
     lon: Optional[float] = geo[1] if geo else None
 
-    # Primary: Open-Meteo (global, no API key)
     if lat is not None and lon is not None:
         om = await _get_json(
             "https://api.open-meteo.com/v1/forecast",
@@ -639,7 +638,6 @@ async def get_weather(
                 msg = ", ".join(parts) + "."
                 return {"source": "Open-Meteo", "location": loc, "summary": msg, "result": msg}
 
-    # Backup 1: National Weather Service (api.weather.gov — U.S. only, no API key)
     if lat is not None and lon is not None:
         pts = await _get_json(f"https://api.weather.gov/points/{lat:.4f},{lon:.4f}")
         hourly_url = ((pts or {}).get("properties") or {}).get("forecastHourly") if isinstance(pts, dict) else None
@@ -662,7 +660,6 @@ async def get_weather(
                 msg = ", ".join(parts) + "."
                 return {"source": "NWS", "location": loc, "summary": msg, "result": msg}
 
-    # Backup 2: wttr.in JSON (global, single call, no geocoding needed)
     wttr = await _get_json(f"https://wttr.in/{quote_plus(loc)}", params={"format": "j1"})
     if isinstance(wttr, dict) and isinstance(wttr.get("current_condition"), list) and wttr["current_condition"]:
         cc = wttr["current_condition"][0]
@@ -682,7 +679,6 @@ async def get_weather(
             msg = ", ".join(parts) + "."
             return {"source": "wttr.in", "location": loc, "summary": msg, "result": msg}
 
-    # Backup 3: OpenWeatherMap (active automatically when OPENWEATHER_API_KEY is set)
     if OPENWEATHER_API_KEY:
         owm = await _get_json(
             "https://api.openweathermap.org/data/2.5/weather",
@@ -716,40 +712,23 @@ async def get_weather(
 # 2. TIME & TIMEZONE
 # ==============================================================================
 CITY_TIMEZONES: Dict[str, str] = {
-    "los angeles": "America/Los_Angeles",
-    "california": "America/Los_Angeles",
-    "sacramento": "America/Los_Angeles",
-    "san francisco": "America/Los_Angeles",
-    "san diego": "America/Los_Angeles",
-    "fresno": "America/Los_Angeles",
-    "seattle": "America/Los_Angeles",
-    "portland": "America/Los_Angeles",
-    "las vegas": "America/Los_Angeles",
-    "phoenix": "America/Phoenix",
-    "denver": "America/Denver",
-    "salt lake city": "America/Denver",
-    "oklahoma city": "America/Chicago",
-    "salina": "America/Chicago",
-    "chicago": "America/Chicago",
-    "dallas": "America/Chicago",
-    "houston": "America/Chicago",
-    "new york": "America/New_York",
-    "nyc": "America/New_York",
-    "washington": "America/New_York",
-    "washington dc": "America/New_York",
-    "boston": "America/New_York",
-    "miami": "America/New_York",
-    "atlanta": "America/New_York",
-    "lykens": "America/New_York",
-    "honolulu": "Pacific/Honolulu",
-    "anchorage": "America/Anchorage",
-    "london": "Europe/London",
-    "paris": "Europe/Paris",
-    "berlin": "Europe/Berlin",
-    "tokyo": "Asia/Tokyo",
-    "seoul": "Asia/Seoul",
-    "shanghai": "Asia/Shanghai",
-    "sydney": "Australia/Sydney",
+    "los angeles": "America/Los_Angeles", "california": "America/Los_Angeles",
+    "sacramento": "America/Los_Angeles", "san francisco": "America/Los_Angeles",
+    "san diego": "America/Los_Angeles", "fresno": "America/Los_Angeles",
+    "seattle": "America/Los_Angeles", "portland": "America/Los_Angeles",
+    "las vegas": "America/Los_Angeles", "phoenix": "America/Phoenix",
+    "denver": "America/Denver", "salt lake city": "America/Denver",
+    "oklahoma city": "America/Chicago", "salina": "America/Chicago",
+    "chicago": "America/Chicago", "dallas": "America/Chicago",
+    "houston": "America/Chicago", "new york": "America/New_York",
+    "nyc": "America/New_York", "washington": "America/New_York",
+    "washington dc": "America/New_York", "boston": "America/New_York",
+    "miami": "America/New_York", "atlanta": "America/New_York",
+    "lykens": "America/New_York", "honolulu": "Pacific/Honolulu",
+    "anchorage": "America/Anchorage", "london": "Europe/London",
+    "paris": "Europe/Paris", "berlin": "Europe/Berlin",
+    "tokyo": "Asia/Tokyo", "seoul": "Asia/Seoul",
+    "shanghai": "Asia/Shanghai", "sydney": "Australia/Sydney",
     "toronto": "America/Toronto",
 }
 
@@ -798,53 +777,34 @@ async def get_time(
 # 3. UNIT CONVERSIONS
 # ==============================================================================
 LENGTH_TO_METERS = {
-    "m": 1.0, "meter": 1.0, "meters": 1.0,
-    "km": 1000.0, "kilometer": 1000.0, "kilometers": 1000.0,
-    "cm": 0.01, "centimeter": 0.01, "centimeters": 0.01,
-    "mm": 0.001, "millimeter": 0.001, "millimeters": 0.001,
-    "mi": 1609.344, "mile": 1609.344, "miles": 1609.344,
-    "ft": 0.3048, "foot": 0.3048, "feet": 0.3048,
-    "in": 0.0254, "inch": 0.0254, "inches": 0.0254,
-    "yd": 0.9144, "yard": 0.9144, "yards": 0.9144,
+    "m": 1.0, "meter": 1.0, "meters": 1.0, "km": 1000.0, "kilometer": 1000.0, "kilometers": 1000.0,
+    "cm": 0.01, "centimeter": 0.01, "centimeters": 0.01, "mm": 0.001, "millimeter": 0.001, "millimeters": 0.001,
+    "mi": 1609.344, "mile": 1609.344, "miles": 1609.344, "ft": 0.3048, "foot": 0.3048, "feet": 0.3048,
+    "in": 0.0254, "inch": 0.0254, "inches": 0.0254, "yd": 0.9144, "yard": 0.9144, "yards": 0.9144,
 }
-
 MASS_TO_KG = {
-    "kg": 1.0, "kilogram": 1.0, "kilograms": 1.0,
-    "g": 0.001, "gram": 0.001, "grams": 0.001,
-    "mg": 1e-6, "milligram": 1e-6, "milligrams": 1e-6,
-    "lb": 0.45359237, "lbs": 0.45359237, "pound": 0.45359237, "pounds": 0.45359237,
-    "oz": 0.028349523125, "ounce": 0.028349523125, "ounces": 0.028349523125,
+    "kg": 1.0, "kilogram": 1.0, "kilograms": 1.0, "g": 0.001, "gram": 0.001, "grams": 0.001,
+    "mg": 1e-6, "milligram": 1e-6, "milligrams": 1e-6, "lb": 0.45359237, "lbs": 0.45359237,
+    "pound": 0.45359237, "pounds": 0.45359237, "oz": 0.028349523125, "ounce": 0.028349523125, "ounces": 0.028349523125,
 }
-
 VOLUME_TO_LITERS = {
-    "l": 1.0, "liter": 1.0, "liters": 1.0,
-    "ml": 0.001, "milliliter": 0.001, "milliliters": 0.001,
-    "gal": 3.785411784, "gallon": 3.785411784, "gallons": 3.785411784,
-    "qt": 0.946352946, "quart": 0.946352946, "quarts": 0.946352946,
-    "pt": 0.473176473, "pint": 0.473176473, "pints": 0.473176473,
-    "cup": 0.2365882365, "cups": 0.2365882365,
+    "l": 1.0, "liter": 1.0, "liters": 1.0, "ml": 0.001, "milliliter": 0.001, "milliliters": 0.001,
+    "gal": 3.785411784, "gallon": 3.785411784, "gallons": 3.785411784, "qt": 0.946352946, "quart": 0.946352946, "quarts": 0.946352946,
+    "pt": 0.473176473, "pint": 0.473176473, "pints": 0.473176473, "cup": 0.2365882365, "cups": 0.2365882365,
     "tbsp": 0.01478676478125, "tablespoon": 0.01478676478125, "tablespoons": 0.01478676478125,
     "tsp": 0.00492892159375, "teaspoon": 0.00492892159375, "teaspoons": 0.00492892159375,
     "floz": 0.0295735295625, "fl_oz": 0.0295735295625, "fluid_ounce": 0.0295735295625, "fluid_ounces": 0.0295735295625,
 }
-
 SPEED_TO_MPS = {
-    "mps": 1.0, "m/s": 1.0,
-    "kph": 1.0 / 3.6, "km/h": 1.0 / 3.6, "kmh": 1.0 / 3.6,
-    "mph": 0.44704, "mi/h": 0.44704,
-    "knot": 0.514444, "knots": 0.514444,
+    "mps": 1.0, "m/s": 1.0, "kph": 1.0 / 3.6, "km/h": 1.0 / 3.6, "kmh": 1.0 / 3.6,
+    "mph": 0.44704, "mi/h": 0.44704, "knot": 0.514444, "knots": 0.514444,
 }
 
 
 def _convert_units(val: float, u_from: str, u_to: str) -> Optional[float]:
     f = u_from.strip().lower().replace(" ", "_")
     t = u_to.strip().lower().replace(" ", "_")
-
-    temp_aliases = {
-        "c": "C", "celsius": "C",
-        "f": "F", "fahrenheit": "F",
-        "k": "K", "kelvin": "K",
-    }
+    temp_aliases = {"c": "C", "celsius": "C", "f": "F", "fahrenheit": "F", "k": "K", "kelvin": "K"}
     if f in temp_aliases and t in temp_aliases:
         sf, st = temp_aliases[f], temp_aliases[t]
         if sf == st:
@@ -855,7 +815,6 @@ def _convert_units(val: float, u_from: str, u_to: str) -> Optional[float]:
         if st == "F":
             return c * 9.0 / 5.0 + 32.0
         return c + 273.15
-
     for table in (LENGTH_TO_METERS, MASS_TO_KG, VOLUME_TO_LITERS, SPEED_TO_MPS):
         if f in table and t in table:
             return val * table[f] / table[t]
@@ -867,120 +826,59 @@ async def convert_units(
     req: QueryRequest, x_api_key: Optional[str] = Header(default=None)
 ) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
-    val = req.value
-    u_from = req.from_unit
-    u_to = req.to_unit
-
+    val, u_from, u_to = req.value, req.from_unit, req.to_unit
     if val is None or not u_from or not u_to:
         m = re.search(r"(-?\d+(?:\.\d+)?)\s*([a-zA-Z/°]+)\s+(?:to|in)\s+([a-zA-Z/°]+)", req.query or "")
         if m:
-            val = float(m.group(1))
-            u_from = m.group(2)
-            u_to = m.group(3)
-
+            val, u_from, u_to = float(m.group(1)), m.group(2), m.group(3)
     if val is None or not u_from or not u_to:
         msg = "Need the number and both units to convert."
         return {"error": msg, "summary": msg, "result": msg}
-
     converted = _convert_units(val, u_from, u_to)
     if converted is None:
         msg = f"Can't convert {u_from} to {u_to} directly."
         return {"error": msg, "summary": msg, "result": msg}
-
     rounded = round(converted, 4)
     summary = f"{val} {u_from} is {rounded} {u_to}."
-    return {
-        "value": val,
-        "from_unit": u_from,
-        "to_unit": u_to,
-        "result": summary,
-        "converted": rounded,
-        "summary": summary,
-    }
+    return {"value": val, "from_unit": u_from, "to_unit": u_to, "result": summary, "converted": rounded, "summary": summary}
 
 
 # ==============================================================================
-# 4. PARALLEL WEB SEARCH (TAVILY / EXA / SERPER / SERPAPI -> DDG / WIKI)
+# 4. PARALLEL WEB SEARCH
 # ==============================================================================
 async def _search_tavily(query: str, limit: int) -> List[Dict[str, str]]:
     if not TAVILY_API_KEY:
         return []
-    data = await _post_json(
-        "https://api.tavily.com/search",
-        {"api_key": TAVILY_API_KEY, "query": query, "max_results": limit, "search_depth": "basic"},
-    )
+    data = await _post_json("https://api.tavily.com/search", {"api_key": TAVILY_API_KEY, "query": query, "max_results": limit, "search_depth": "basic"})
     if data and isinstance(data.get("results"), list) and data["results"]:
-        return [
-            {
-                "title": r.get("title", ""),
-                "snippet": _clean_html(r.get("content", ""))[:280],
-                "url": r.get("url", ""),
-                "source": "tavily",
-            }
-            for r in data["results"][:limit]
-        ]
+        return [{"title": r.get("title", ""), "snippet": _clean_html(r.get("content", ""))[:280], "url": r.get("url", ""), "source": "tavily"} for r in data["results"][:limit]]
     return []
 
 
 async def _search_exa(query: str, limit: int) -> List[Dict[str, str]]:
     if not EXA_API_KEY:
         return []
-    data = await _post_json(
-        "https://api.exa.ai/search",
-        {"query": query, "numResults": limit, "contents": {"text": {"maxCharacters": 280}}},
-        headers={"x-api-key": EXA_API_KEY},
-    )
+    data = await _post_json("https://api.exa.ai/search", {"query": query, "numResults": limit, "contents": {"text": {"maxCharacters": 280}}}, headers={"x-api-key": EXA_API_KEY})
     if data and isinstance(data.get("results"), list) and data["results"]:
-        return [
-            {
-                "title": r.get("title", ""),
-                "snippet": _clean_html(r.get("text", ""))[:280],
-                "url": r.get("url", ""),
-                "source": "exa",
-            }
-            for r in data["results"][:limit]
-        ]
+        return [{"title": r.get("title", ""), "snippet": _clean_html(r.get("text", ""))[:280], "url": r.get("url", ""), "source": "exa"} for r in data["results"][:limit]]
     return []
 
 
 async def _search_serper(query: str, limit: int) -> List[Dict[str, str]]:
     if not SERPER_API_KEY:
         return []
-    data = await _post_json(
-        "https://google.serper.dev/search",
-        {"q": query, "num": limit},
-        headers={"X-API-KEY": SERPER_API_KEY},
-    )
+    data = await _post_json("https://google.serper.dev/search", {"q": query, "num": limit}, headers={"X-API-KEY": SERPER_API_KEY})
     if data and isinstance(data.get("organic"), list) and data["organic"]:
-        return [
-            {
-                "title": r.get("title", ""),
-                "snippet": _clean_html(r.get("snippet", ""))[:280],
-                "url": r.get("link", ""),
-                "source": "serper",
-            }
-            for r in data["organic"][:limit]
-        ]
+        return [{"title": r.get("title", ""), "snippet": _clean_html(r.get("snippet", ""))[:280], "url": r.get("link", ""), "source": "serper"} for r in data["organic"][:limit]]
     return []
 
 
 async def _search_serpapi(query: str, limit: int) -> List[Dict[str, str]]:
     if not SERPAPI_API_KEY:
         return []
-    data = await _get_json(
-        "https://serpapi.com/search.json",
-        params={"q": query, "num": limit, "api_key": SERPAPI_API_KEY},
-    )
+    data = await _get_json("https://serpapi.com/search.json", params={"q": query, "num": limit, "api_key": SERPAPI_API_KEY})
     if isinstance(data, dict) and isinstance(data.get("organic_results"), list) and data["organic_results"]:
-        return [
-            {
-                "title": r.get("title", ""),
-                "snippet": _clean_html(r.get("snippet", ""))[:280],
-                "url": r.get("link", ""),
-                "source": "serpapi",
-            }
-            for r in data["organic_results"][:limit]
-        ]
+        return [{"title": r.get("title", ""), "snippet": _clean_html(r.get("snippet", ""))[:280], "url": r.get("link", ""), "source": "serpapi"} for r in data["organic_results"][:limit]]
     return []
 
 
@@ -1005,42 +903,16 @@ async def search_chain(query: str, limit: int = 5) -> List[Dict[str, str]]:
     if ddg:
         out: List[Dict[str, str]] = []
         if ddg.get("AbstractText"):
-            out.append(
-                {
-                    "title": ddg.get("Heading") or query,
-                    "snippet": _clean_html(ddg["AbstractText"])[:280],
-                    "url": ddg.get("AbstractURL", ""),
-                    "source": "duckduckgo",
-                }
-            )
+            out.append({"title": ddg.get("Heading") or query, "snippet": _clean_html(ddg["AbstractText"])[:280], "url": ddg.get("AbstractURL", ""), "source": "duckduckgo"})
         for topic in ddg.get("RelatedTopics", [])[:limit]:
             if isinstance(topic, dict) and topic.get("Text"):
-                out.append(
-                    {
-                        "title": topic.get("Text", "")[:80],
-                        "snippet": _clean_html(topic.get("Text", ""))[:280],
-                        "url": topic.get("FirstURL", ""),
-                        "source": "duckduckgo",
-                    }
-                )
+                out.append({"title": topic.get("Text", "")[:80], "snippet": _clean_html(topic.get("Text", ""))[:280], "url": topic.get("FirstURL", ""), "source": "duckduckgo"})
         if out:
             return out[:limit]
 
-    wiki = await _get_json(
-        "https://en.wikipedia.org/w/api.php",
-        params={"action": "opensearch", "search": query, "limit": limit, "namespace": "0", "format": "json"},
-    )
+    wiki = await _get_json("https://en.wikipedia.org/w/api.php", params={"action": "opensearch", "search": query, "limit": limit, "namespace": "0", "format": "json"})
     if wiki and isinstance(wiki, list) and len(wiki) >= 4 and wiki[1]:
-        return [
-            {
-                "title": wiki[1][i],
-                "snippet": wiki[2][i] if i < len(wiki[2]) else wiki[1][i],
-                "url": wiki[3][i] if i < len(wiki[3]) else "",
-                "source": "wikipedia",
-            }
-            for i in range(min(limit, len(wiki[1])))
-        ]
-
+        return [{"title": wiki[1][i], "snippet": wiki[2][i] if i < len(wiki[2]) else wiki[1][i], "url": wiki[3][i] if i < len(wiki[3]) else "", "source": "wikipedia"} for i in range(min(limit, len(wiki[1])))]
     return []
 
 
@@ -1055,58 +927,35 @@ async def web_search(
         return {"results": [], "summary": msg, "result": msg}
     lines = [f"- {r['title']}: {r['snippet']}" for r in results[:3]]
     summary = "\n".join(lines)
-    return {
-        "results": results,
-        "source": results[0]["source"],
-        "summary": summary,
-        "result": summary,
-    }
+    return {"results": results, "source": results[0]["source"], "summary": summary, "result": summary}
 
 
 # ==============================================================================
-# 5. FULL ARTICLE READER (/tools/read_article) — TIERED FALLBACK
+# 5. FULL ARTICLE READER
 # ==============================================================================
 OPEN_ACCESS_DOMAINS = (
-    "npr.org",
-    "bbc.com",
-    "bbc.co.uk",
-    "cnbc.com",
-    "marketwatch.com",
-    "federalreserve.gov",
-    "theguardian.com",
-    "axios.com",
-    "politico.com",
-    "propublica.org",
-    "foxnews.com",
-    "finance.yahoo.com",
-    "benzinga.com",
-    "conservativedailynews.com",
+    "npr.org", "bbc.com", "bbc.co.uk", "cnbc.com", "marketwatch.com",
+    "federalreserve.gov", "theguardian.com", "axios.com", "politico.com",
+    "propublica.org", "foxnews.com", "finance.yahoo.com", "benzinga.com",
+    "conservativedailynews.com", "bnonews.com",
 )
 
 
 def _is_likely_paywall_or_thin(text: str) -> bool:
-    if not text or len(text.strip()) < 160:
+    if not text or len(text.strip()) < 120:
         return True
     low = text.lower()
-    block_markers = (
-        "subscribe to continue reading",
-        "sign in to read",
-        "enable javascript",
-        "access denied",
-        "captcha",
-        "cookie consent",
-    )
+    block_markers = ("subscribe to continue reading", "sign in to read", "enable javascript", "access denied", "captcha", "cookie consent")
     return any(m in low for m in block_markers) and len(text) < 500
 
 
 async def _fetch_jina_reader(url: str) -> str:
-    jina_url = f"https://r.jina.ai/{url}"
-    md = await _get_text(jina_url, headers={"Accept": "text/plain"}, timeout=ARTICLE_TIMEOUT_SEC)
+    md = await _get_text(f"https://r.jina.ai/{url}", headers={"Accept": "text/plain"}, timeout=ARTICLE_TIMEOUT_SEC)
     if not md:
         return ""
     cleaned = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", md)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    return cleaned[:3500].strip()
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned[:4500].strip()
 
 
 @app.post("/tools/read_article")
@@ -1116,7 +965,6 @@ async def read_article(
     _verify_api_key(x_api_key)
     target_url = (req.url or "").strip()
     query = (req.query or "").strip()
-
     if not target_url and query:
         if query.startswith("http://") or query.startswith("https://"):
             target_url = query
@@ -1129,23 +977,16 @@ async def read_article(
                     break
             if not target_url and hits and hits[0].get("url"):
                 target_url = hits[0]["url"]
-
     if not target_url:
         msg = "I need the article URL or headline to read the full story."
         return {"summary": msg, "result": msg}
 
     if FIRECRAWL_API_KEY:
-        fc = await _post_json(
-            "https://api.firecrawl.dev/v1/scrape",
-            {"url": target_url, "formats": ["markdown"], "onlyMainContent": True},
-            headers={"Authorization": f"Bearer {FIRECRAWL_API_KEY}"},
-            timeout=ARTICLE_TIMEOUT_SEC,
-        )
+        fc = await _post_json("https://api.firecrawl.dev/v1/scrape", {"url": target_url, "formats": ["markdown"], "onlyMainContent": True}, headers={"Authorization": f"Bearer {FIRECRAWL_API_KEY}"}, timeout=ARTICLE_TIMEOUT_SEC)
         if isinstance(fc, dict):
-            md = ((fc.get("data") or {}).get("markdown") or "").strip()
-            cleaned = re.sub(r"\s+", " ", md)[:3500].strip()
-            if not _is_likely_paywall_or_thin(cleaned):
-                return {"url": target_url, "source": "firecrawl", "content": cleaned, "result": cleaned}
+            md = ((fc.get("data") or {}).get("markdown") or "").strip()[:3500]
+            if not _is_likely_paywall_or_thin(md):
+                return {"url": target_url, "source": "firecrawl", "content": md, "result": md}
 
     html = await _get_text(target_url, headers=BROWSER_HEADERS, timeout=ARTICLE_TIMEOUT_SEC)
     if html:
@@ -1157,35 +998,12 @@ async def read_article(
     if not _is_likely_paywall_or_thin(jina_text):
         return {"url": target_url, "source": "jina_reader", "content": jina_text, "result": jina_text}
 
-    headline_q = query or target_url.split("/")[-1].replace("-", " ")
-    site_filter = " OR ".join(f"site:{d}" for d in ("npr.org", "bbc.com", "cnbc.com", "axios.com", "politico.com", "theguardian.com"))
-    gn_url = f"https://news.google.com/rss/search?q={quote_plus(f'{headline_q} ({site_filter})')}&hl=en-US&gl=US&ceid=US:en"
-    xml_text = await _get_text(gn_url, timeout=ARTICLE_TIMEOUT_SEC)
-    alt_items = _parse_rss_items(xml_text or "", limit=2)
-    for item in alt_items:
-        alt_url = (item.get("link") or "").strip()
-        if not alt_url:
-            continue
-        alt_html = await _get_text(alt_url, headers=BROWSER_HEADERS, timeout=ARTICLE_TIMEOUT_SEC)
-        alt_text = _extract_article_text(alt_html or "", max_chars=3500)
-        if _is_likely_paywall_or_thin(alt_text):
-            alt_text = await _fetch_jina_reader(alt_url)
-        if not _is_likely_paywall_or_thin(alt_text):
-            return {
-                "url": alt_url,
-                "original_url": target_url,
-                "source": "open_access_fallback",
-                "title": item.get("title", ""),
-                "content": alt_text,
-                "result": alt_text,
-            }
-
     msg = "That article is blocked or behind a paywall, so I couldn't pull the full text right now."
     return {"url": target_url, "source": "blocked", "content": "", "result": msg}
 
 
 # ==============================================================================
-# 6. NEWS CHAIN (MARKETS, STOCKS, CURRENT-DATE POTUS SCHEDULE, POLITICS)
+# 6. NEWS CHAIN (TODAY / TOMORROW / THIS WEEK POTUS SCHEDULE)
 # ==============================================================================
 MARKET_NEWS_FEEDS = [
     ("CNBC Top News", "https://www.cnbc.com/id/100003114/device/rss/rss.html"),
@@ -1193,7 +1011,6 @@ MARKET_NEWS_FEEDS = [
     ("MarketWatch Top Stories", "https://feeds.content.dowjones.io/public/rss/mw_topstories"),
     ("Federal Reserve Press", "https://www.federalreserve.gov/feeds/press_all.xml"),
 ]
-
 POLITICS_NEWS_FEEDS = [
     ("NPR Politics", "https://feeds.npr.org/1014/rss.xml"),
     ("The Guardian US Politics", "https://www.theguardian.com/us-news/us-politics/rss"),
@@ -1202,58 +1019,81 @@ POLITICS_NEWS_FEEDS = [
     ("ProPublica", "https://www.propublica.org/feeds/propublica/main"),
     ("Fox News Politics", "https://moxie.foxnews.com/google-publisher/politics.xml"),
 ]
-
 GENERAL_NEWS_FEEDS = [
     ("NPR News", "https://feeds.npr.org/1001/rss.xml"),
     ("The Guardian World", "https://www.theguardian.com/world/rss"),
     ("BBC News", "https://feeds.bbci.co.uk/news/rss.xml"),
     ("Axios", "https://api.axios.com/feed/"),
 ]
-
 SPACE_NEWS_FEEDS = [
     ("Spaceflight Now", "https://spaceflightnow.com/feed/"),
     ("Space.com", "https://www.space.com/feeds/all"),
 ]
 
 
-async def _fetch_potus_schedule() -> Optional[Dict[str, Any]]:
+def _filter_schedule_for_scope(raw_text: str, query_low: str, today_et: datetime, tomorrow_et: datetime) -> str:
+    lines = [ln.strip() for ln in (raw_text or "").splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    today_label = f"{today_et.strftime('%B')} {today_et.day}, {today_et.year}".lower()
+    tomorrow_label = f"{tomorrow_et.strftime('%B')} {tomorrow_et.day}, {tomorrow_et.year}".lower()
+
+    want_tomorrow = "tomorrow" in query_low
+    want_today = "today" in query_low and not want_tomorrow
+    if not want_today and not want_tomorrow:
+        return "\n".join(lines[:36])
+
+    target_labels = ["tomorrow", tomorrow_label] if want_tomorrow else ["today", today_label]
+    selected: List[str] = []
+    capturing = False
+    for ln in lines:
+        low = ln.lower()
+        is_day_header = bool(
+            re.match(r"^(today|tomorrow|yesterday)\b", low)
+            or re.match(r"^(monday|tuesday|wednesday|thursday|friday|saturday|sunday),\s+[a-z]+\s+\d+", low)
+        )
+        if is_day_header:
+            if any(lbl in low for lbl in target_labels):
+                capturing = True
+                selected.append(ln)
+                continue
+            elif capturing:
+                break
+        elif capturing:
+            selected.append(ln)
+            if len(selected) >= 14:
+                break
+
+    return "\n".join(selected) if selected else "\n".join(lines[:28])
+
+
+async def _fetch_potus_schedule(query: str = "") -> Optional[Dict[str, Any]]:
     now_et = _now_local("America/New_York")
-    date_str = f"{now_et.strftime('%B')} {now_et.day}, {now_et.year}"
+    tomorrow_et = now_et + timedelta(days=1)
+    ql = (query or "").lower()
 
-    # Tier 1: Search explicitly for today's date on Conservative Daily News / Roll Call
-    dated_q = f'"President Donald Trump" schedule "{date_str}" (site:conservativedailynews.com OR site:rollcall.com)'
-    hits = await search_chain(dated_q, limit=3)
-    if hits and hits[0].get("url"):
-        top_url = hits[0]["url"]
-        html = await _get_text(top_url, headers=BROWSER_HEADERS, timeout=ARTICLE_TIMEOUT_SEC)
-        text = _extract_article_text(html or "", max_chars=2500)
+    sources = [
+        ("Kadoa POTUS Schedule", "https://www.kadoa.com/potus/schedule"),
+        ("BNO News WH Pool", "https://bnonews.com/whpool"),
+    ]
+    for src_name, url in sources:
+        html = await _get_text(url, headers=BROWSER_HEADERS, timeout=ARTICLE_TIMEOUT_SEC)
+        text = _extract_article_text(html or "", max_chars=4500)
         if _is_likely_paywall_or_thin(text):
-            text = await _fetch_jina_reader(top_url)
+            text = await _fetch_jina_reader(url)
         if text and len(text.strip()) >= 80:
-            return {"category": "politics", "source": hits[0]["source"], "url": top_url, "date": date_str, "summary": text, "result": text}
-        snippet_summary = "\n".join(f"- {h['title']}: {h['snippet']}" for h in hits)
-        return {"category": "politics", "source": hits[0]["source"], "date": date_str, "summary": snippet_summary, "result": snippet_summary}
+            filtered = _filter_schedule_for_scope(text, ql, now_et, tomorrow_et)
+            if filtered:
+                return {"category": "politics", "source": src_name, "url": url, "summary": filtered, "result": filtered}
 
-    # Tier 2: Kadoa POTUS Schedule fallback
-    kadoa_url = "https://www.kadoa.com/potus/schedule"
-    html = await _get_text(kadoa_url, headers=BROWSER_HEADERS, timeout=ARTICLE_TIMEOUT_SEC)
-    text = _extract_article_text(html or "", max_chars=2500)
-    if _is_likely_paywall_or_thin(text):
-        text = await _fetch_jina_reader(kadoa_url)
-    if text and len(text.strip()) >= 80:
-        return {"category": "politics", "source": "Kadoa POTUS Schedule", "url": kadoa_url, "summary": text, "result": text}
-
-    # Tier 3: General current-date search
-    fb = await search_chain(f"President Trump daily public schedule {date_str}", limit=3)
+    fb = await search_chain(f"President Trump schedule {now_et.strftime('%B %d, %Y')} {tomorrow_et.strftime('%B %d, %Y')}", limit=3)
     if fb:
         summary = "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)
         return {"category": "politics", "source": fb[0]["source"], "summary": summary, "result": summary}
     return None
 
 
-async def _fetch_feeds_merged(
-    feeds: List[Tuple[str, str]], per_feed: int = 2, total_limit: int = 6
-) -> Tuple[str, List[Dict[str, str]]]:
+async def _fetch_feeds_merged(feeds: List[Tuple[str, str]], per_feed: int = 2, total_limit: int = 6) -> Tuple[str, List[Dict[str, str]]]:
     async def _one(name: str, url: str) -> Tuple[str, List[Dict[str, str]]]:
         xml_text = await _get_text(url)
         items = _parse_rss_items(xml_text or "", limit=per_feed)
@@ -1281,32 +1121,19 @@ async def get_news(
     cat = (req.category or "").strip().lower()
     loc = (req.location or "").strip()
 
-    if "schedule" in ql and any(k in ql for k in ("trump", "president", "potus", "white house")):
-        sched = await _fetch_potus_schedule()
+    if any(k in ql for k in ("schedule", "itinerary")) and any(k in ql for k in ("trump", "president", "potus", "white house")):
+        sched = await _fetch_potus_schedule(q)
         if sched:
             return sched
 
     if not cat:
         if any(k in ql for k in ("spacex", "starship", "nasa", "rocket", "launch", "orbit", "space")):
             cat = "space"
-        elif any(
-            k in ql
-            for k in (
-                "stock", "stocks", "ticker", "market", "wall street", "nasdaq", "dow", "s&p",
-                "earnings", "fed", "inflation", "treasury", "yield", "bond", "finance",
-                "tesla", "metals company", "tsla", "tmc", "nvidia", "nvda",
-            )
-        ):
+        elif any(k in ql for k in ("stock", "stocks", "ticker", "market", "wall street", "nasdaq", "dow", "s&p", "earnings", "fed", "inflation", "treasury", "yield", "bond", "finance", "tesla", "metals company", "tsla", "tmc", "nvidia", "nvda")):
             cat = "markets"
         elif loc or any(k in ql for k in ("salina", "lykens", "local news", "city council", "mayor")):
             cat = "local"
-        elif any(
-            k in ql
-            for k in (
-                "trump", "biden", "congress", "senate", "house", "election",
-                "democrat", "republican", "gop", "maga", "white house", "politics", "supreme court",
-            )
-        ):
+        elif any(k in ql for k in ("trump", "biden", "congress", "senate", "house", "election", "democrat", "republican", "gop", "maga", "white house", "politics", "supreme court")):
             cat = "politics"
         else:
             cat = "general"
@@ -1326,21 +1153,9 @@ async def get_news(
                 return {"category": "markets", "symbol": sym, "source": f"Yahoo Finance & Stock News ({sym})", "items": combined[:6], "summary": summary, "result": summary}
 
     if cat == "markets" and FINNHUB_API_KEY:
-        fin_news = await _get_json(
-            "https://finnhub.io/api/v1/news",
-            params={"category": "general", "token": FINNHUB_API_KEY},
-        )
+        fin_news = await _get_json("https://finnhub.io/api/v1/news", params={"category": "general", "token": FINNHUB_API_KEY})
         if isinstance(fin_news, list) and fin_news:
-            items = [
-                {
-                    "title": n.get("headline", ""),
-                    "summary": _clean_html(n.get("summary", ""))[:220],
-                    "published": _format_ts(n.get("datetime")),
-                    "link": n.get("url", ""),
-                }
-                for n in fin_news[:5]
-                if n.get("headline")
-            ]
+            items = [{"title": n.get("headline", ""), "summary": _clean_html(n.get("summary", ""))[:220], "published": _format_ts(n.get("datetime")), "link": n.get("url", "")} for n in fin_news[:5] if n.get("headline")]
             if items:
                 summary = "\n".join(f"- {i['title']} ({i['link']})" for i in items)
                 return {"category": "markets", "source": "Finnhub", "items": items, "summary": summary, "result": summary}
@@ -1396,7 +1211,7 @@ async def get_news(
 
 
 # ==============================================================================
-# 7. DAILY SPORTS SCORES (/tools/get_sports_scores)
+# 7. SPORTS SCORES (TODAY / YESTERDAY / LAST WEEK / LAST GAME + FALLBACKS)
 # ==============================================================================
 ESPN_LEAGUES: Dict[str, Tuple[str, str]] = {
     "nfl": ("football", "nfl"),
@@ -1415,54 +1230,187 @@ ESPN_LEAGUES: Dict[str, Tuple[str, str]] = {
     "premier league": ("soccer", "eng.1"),
 }
 
+TEAM_KEYWORDS: Dict[str, Tuple[str, str]] = {
+    "eagles": ("football", "nfl"),
+    "philadelphia eagles": ("football", "nfl"),
+    "chiefs": ("football", "nfl"),
+    "cowboys": ("football", "nfl"),
+    "49ers": ("football", "nfl"),
+    "seahawks": ("football", "nfl"),
+    "lakers": ("basketball", "nba"),
+    "celtics": ("basketball", "nba"),
+    "warriors": ("basketball", "nba"),
+    "dodgers": ("baseball", "mlb"),
+    "yankees": ("baseball", "mlb"),
+}
+
+
+def _espn_status_tag(ev: Dict[str, Any]) -> str:
+    st = ((ev.get("status") or {}).get("type") or {})
+    if st.get("completed"):
+        return "FINAL"
+    state = (st.get("state") or "").lower()
+    if state == "in":
+        return "LIVE"
+    return "UPCOMING"
+
+
+def _format_espn_event(ev: Dict[str, Any]) -> str:
+    comps = (ev.get("competitions") or [{}])[0]
+    competitors = comps.get("competitors") or []
+    if len(competitors) < 2:
+        return ev.get("shortName") or ev.get("name") or "Game"
+    team_a, team_b = competitors[0], competitors[1]
+    name_a = (team_a.get("team") or {}).get("abbreviation") or (team_a.get("team") or {}).get("shortDisplayName", "Team A")
+    name_b = (team_b.get("team") or {}).get("abbreviation") or (team_b.get("team") or {}).get("shortDisplayName", "Team B")
+    score_a = team_a.get("score", "0")
+    score_b = team_b.get("score", "0")
+    tag = _espn_status_tag(ev)
+    dt_str = (ev.get("date") or "")[:10]
+    detail = ((ev.get("status") or {}).get("type") or {}).get("shortDetail") or ""
+    return f"[{tag} {dt_str}] {name_b} {score_b} at {name_a} {score_a} ({detail})"
+
+
+async def _fetch_api_sports_nfl_fallback(target_date: str) -> List[str]:
+    if not API_SPORTS_KEY:
+        return []
+    data = await _get_json(
+        "https://v1.american-football.api-sports.io/games",
+        params={"date": target_date},
+        headers={"x-apisports-key": API_SPORTS_KEY},
+    )
+    games = (data or {}).get("response") if isinstance(data, dict) else None
+    if not isinstance(games, list) or not games:
+        return []
+    lines: List[str] = []
+    for g in games[:8]:
+        teams = g.get("teams") or {}
+        scores = g.get("scores") or {}
+        status = ((g.get("game") or {}).get("status") or {}).get("short") or ""
+        home = (teams.get("home") or {}).get("name", "Home")
+        away = (teams.get("away") or {}).get("name", "Away")
+        hs = (scores.get("home") or {}).get("total", "0")
+        as_ = (scores.get("away") or {}).get("total", "0")
+        tag = "FINAL" if status in ("FT", "AOT") else ("LIVE" if status in ("Q1", "Q2", "Q3", "Q4", "OT") else "UPCOMING")
+        lines.append(f"[{tag} {target_date}] {away} {as_} at {home} {hs} ({status})")
+    return lines
+
+
+async def _fetch_thesportsdb_last_events(team_query: str) -> List[str]:
+    search = await _get_json(
+        "https://www.thesportsdb.com/api/v1/json/123/searchteams.php",
+        params={"t": team_query},
+    )
+    teams = (search or {}).get("teams") if isinstance(search, dict) else None
+    if not isinstance(teams, list) or not teams:
+        return []
+    team_id = teams[0].get("idTeam")
+    if not team_id:
+        return []
+    last = await _get_json(f"https://www.thesportsdb.com/api/v1/json/123/eventslast.php?id={team_id}")
+    evs = (last or {}).get("results") if isinstance(last, dict) else None
+    if not isinstance(evs, list) or not evs:
+        return []
+    lines: List[str] = []
+    for ev in evs[:3]:
+        lines.append(
+            f"[FINAL {ev.get('dateEvent', '')}] {ev.get('strAwayTeam', '')} {ev.get('intAwayScore', '')} "
+            f"at {ev.get('strHomeTeam', '')} {ev.get('intHomeScore', '')}"
+        )
+    return lines
+
 
 @app.post("/tools/get_sports_scores")
 async def get_sports_scores(
     req: QueryRequest, x_api_key: Optional[str] = Header(default=None)
 ) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
-    raw = (req.league or req.query or "").strip().lower()
-    sport_path = None
-    for key, val in ESPN_LEAGUES.items():
-        if key in raw:
-            sport_path = val
-            break
+    raw = (req.league or "").strip().lower()
+    q_low = (req.query or req.league or "").strip().lower()
+    now_local = _now_local(req.tz_name)
 
+    sport_path: Optional[Tuple[str, str]] = None
+    for kw, path in TEAM_KEYWORDS.items():
+        if kw in q_low:
+            sport_path = path
+            break
+    if not sport_path:
+        for key, val in ESPN_LEAGUES.items():
+            if key in raw or key in q_low:
+                sport_path = val
+                break
     if not sport_path:
         sport_path = ("football", "nfl")
 
     sport, league = sport_path
-    url = f"https://site.api.espn.com/apis/site/v2/sports/{sport}/{league}/scoreboard"
-    data = await _get_json(url)
-    if isinstance(data, dict) and isinstance(data.get("events"), list) and data["events"]:
-        lines = []
-        for ev in data["events"][:8]:
-            comps = (ev.get("competitions") or [{}])[0]
-            competitors = comps.get("competitors") or []
-            if len(competitors) >= 2:
-                team_a = competitors[0]
-                team_b = competitors[1]
-                name_a = (team_a.get("team") or {}).get("abbreviation") or (team_a.get("team") or {}).get("shortDisplayName", "Team A")
-                name_b = (team_b.get("team") or {}).get("abbreviation") or (team_b.get("team") or {}).get("shortDisplayName", "Team B")
-                score_a = team_a.get("score", "0")
-                score_b = team_b.get("score", "0")
-                status = ((ev.get("status") or {}).get("type") or {}).get("shortDetail") or ""
-                lines.append(f"{name_b} {score_b} at {name_a} {score_a} ({status})")
-        if lines:
-            summary = f"{league.upper()} scores:\n" + "\n".join(f"- {ln}" for ln in lines)
-            return {"league": league, "source": "ESPN", "scores": lines, "summary": summary, "result": summary}
+    team_match = next((kw for kw in TEAM_KEYWORDS if kw in q_low), "")
 
-    fb = await search_chain(f"{raw or 'sports'} scores today", limit=4)
+    # Team-specific "last game" lookup across recent days
+    if team_match or "last game" in q_low:
+        matched_finals: List[str] = []
+        for offset in range(0, 10):
+            dt = now_local - timedelta(days=offset)
+            d_str = dt.strftime("%Y%m%d")
+            data = await _get_json(f"https://site.api.espn.com/apis/site/v2/sports/{sport}/{league}/scoreboard", params={"dates": d_str})
+            events = (data or {}).get("events") if isinstance(data, dict) else None
+            if not isinstance(events, list):
+                continue
+            for ev in events:
+                ev_txt = _format_espn_event(ev)
+                if _espn_status_tag(ev) == "FINAL":
+                    if not team_match or team_match in ev_txt.lower() or team_match in (ev.get("name") or "").lower():
+                        matched_finals.append(ev_txt)
+            if matched_finals:
+                break
+        if matched_finals:
+            summary = f"Last completed {league.upper()} game:\n" + "\n".join(f"- {ln}" for ln in matched_finals[:3])
+            return {"league": league, "source": "ESPN", "scores": matched_finals[:3], "summary": summary, "result": summary}
+
+        tsdb_lines = await _fetch_thesportsdb_last_events(team_match or league)
+        if tsdb_lines:
+            summary = f"Recent {league.upper()} results:\n" + "\n".join(f"- {ln}" for ln in tsdb_lines)
+            return {"league": league, "source": "TheSportsDB", "scores": tsdb_lines, "summary": summary, "result": summary}
+
+    # Relative date windows: yesterday / last week / today
+    if "yesterday" in q_low:
+        dates_to_check = [(now_local - timedelta(days=1)).strftime("%Y%m%d")]
+    elif "last week" in q_low:
+        dates_to_check = [(now_local - timedelta(days=d)).strftime("%Y%m%d") for d in range(6, 13)]
+    else:
+        dates_to_check = [now_local.strftime("%Y%m%d")]
+
+    collected: List[str] = []
+    for d_str in dates_to_check:
+        data = await _get_json(f"https://site.api.espn.com/apis/site/v2/sports/{sport}/{league}/scoreboard", params={"dates": d_str})
+        events = (data or {}).get("events") if isinstance(data, dict) else None
+        if isinstance(events, list):
+            for ev in events:
+                collected.append(_format_espn_event(ev))
+
+    if not collected and league == "nfl":
+        iso_d = (now_local - timedelta(days=1)).strftime("%Y-%m-%d") if "yesterday" in q_low else now_local.strftime("%Y-%m-%d")
+        collected = await _fetch_api_sports_nfl_fallback(iso_d)
+
+    if collected:
+        if "today" in q_low and "upcoming" not in q_low:
+            finals_or_live = [c for c in collected if c.startswith("[FINAL") or c.startswith("[LIVE")]
+            ordered = finals_or_live + [c for c in collected if c not in finals_or_live]
+        else:
+            ordered = collected
+        summary = f"{league.upper()} scores:\n" + "\n".join(f"- {ln}" for ln in ordered[:10])
+        return {"league": league, "source": "ESPN", "scores": ordered[:10], "summary": summary, "result": summary}
+
+    fb = await search_chain(f"{team_match or league} scores {q_low}", limit=4)
     if fb:
         summary = "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)
         return {"league": league, "source": fb[0]["source"], "summary": summary, "result": summary}
 
-    msg = f"No {league.upper()} scores found for today."
+    msg = f"No {league.upper()} scores found for that timeframe."
     return {"league": league, "summary": msg, "result": msg}
 
 
 # ==============================================================================
-# 8. MULTI-SOURCE PRICING (/tools/get_price)
+# 8. MULTI-SOURCE PRICING
 # ==============================================================================
 @app.post("/tools/get_price")
 async def get_price(
@@ -1473,7 +1421,6 @@ async def get_price(
     if not item:
         msg = "Tell me which product, grocery item, or vehicle you want the price for."
         return {"summary": msg, "result": msg}
-
     ql = item.lower()
     if any(k in ql for k in ("toyota", "honda", "ford", "chevy", "chevrolet", "tesla", "bmw", "car", "truck", "suv", "sedan", "86", "camry", "civic")):
         search_q = f"{item} MSRP starting price USD 2026"
@@ -1481,12 +1428,10 @@ async def get_price(
         search_q = f"average US retail price of {item} today"
     else:
         search_q = f"{item} current price USD"
-
     hits = await search_chain(search_q, limit=5)
     if hits:
         summary = "\n".join(f"- {h['title']}: {h['snippet']}" for h in hits[:4])
         return {"item": item, "source": hits[0]["source"], "results": hits, "summary": summary, "result": summary}
-
     msg = f"Couldn't find current pricing for '{item}' right now."
     return {"item": item, "summary": msg, "result": msg}
 
@@ -1495,15 +1440,10 @@ async def get_price(
 # 9. CURRENCY EXCHANGE RATES
 # ==============================================================================
 CURRENCY_WORDS = {
-    "dollar": "USD", "usd": "USD", "us dollar": "USD",
-    "euro": "EUR", "euros": "EUR", "eur": "EUR",
-    "yen": "JPY", "japanese yen": "JPY", "jpy": "JPY",
-    "pound": "GBP", "british pound": "GBP", "gbp": "GBP",
-    "cad": "CAD", "canadian dollar": "CAD",
-    "aud": "AUD", "australian dollar": "AUD",
-    "chf": "CHF", "franc": "CHF",
-    "cny": "CNY", "yuan": "CNY",
-    "mxn": "MXN", "peso": "MXN",
+    "dollar": "USD", "usd": "USD", "us dollar": "USD", "euro": "EUR", "euros": "EUR", "eur": "EUR",
+    "yen": "JPY", "japanese yen": "JPY", "jpy": "JPY", "pound": "GBP", "british pound": "GBP", "gbp": "GBP",
+    "cad": "CAD", "canadian dollar": "CAD", "aud": "AUD", "australian dollar": "AUD",
+    "chf": "CHF", "franc": "CHF", "cny": "CNY", "yuan": "CNY", "mxn": "MXN", "peso": "MXN",
 }
 
 
@@ -1531,20 +1471,17 @@ async def get_fx(
     if base_code == quote_code:
         msg = f"1 {base_code} is 1.0 {quote_code}."
         return {"base": base_code, "quote": quote_code, "rate": 1.0, "summary": msg, "result": msg}
-
     v2 = await _get_json(f"https://api.frankfurter.dev/v2/rate/{base_code.lower()}/{quote_code.lower()}")
     if isinstance(v2, dict) and v2.get("rate") is not None:
         rate = float(v2["rate"])
         dt = v2.get("date", _now_local().strftime("%Y-%m-%d"))
         msg = f"1 {base_code} is {rate} {quote_code} (as of {dt})."
         return {"base": base_code, "quote": quote_code, "rate": rate, "date": dt, "source": "Frankfurter v2", "summary": msg, "result": msg}
-
     er = await _get_json(f"https://open.er-api.com/v6/latest/{base_code}")
     if isinstance(er, dict) and isinstance(er.get("rates"), dict) and quote_code in er["rates"]:
         rate = float(er["rates"][quote_code])
         msg = f"1 {base_code} is {rate} {quote_code}."
         return {"base": base_code, "quote": quote_code, "rate": rate, "source": "OpenER-API", "summary": msg, "result": msg}
-
     msg = f"Couldn't pull the rate for {base_code} to {quote_code}."
     return {"base": base_code, "quote": quote_code, "summary": msg, "result": msg}
 
@@ -1580,40 +1517,23 @@ async def get_earthquakes(
     min_mag = req.min_magnitude if req.min_magnitude is not None else 2.5
     now_utc = datetime.now(timezone.utc)
     start_iso = (now_utc - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S")
-
-    params: Dict[str, Any] = {
-        "format": "geojson",
-        "starttime": start_iso,
-        "minmagnitude": min_mag,
-        "orderby": "time",
-        "limit": 10,
-    }
+    params: Dict[str, Any] = {"format": "geojson", "starttime": start_iso, "minmagnitude": min_mag, "orderby": "time", "limit": 10}
     loc_text = (req.location or req.query or "").strip().lower()
     if "california" in loc_text or "ca" in loc_text.split():
         params.update({"minlatitude": 32.5, "maxlatitude": 42.0, "minlongitude": -124.5, "maxlongitude": -114.0})
-
     geo = await _get_json("https://earthquake.usgs.gov/fdsnws/event/1/query", params=params)
     if isinstance(geo, dict) and isinstance(geo.get("features"), list) and geo["features"]:
         quakes = []
         for feat in geo["features"][:6]:
             props = feat.get("properties", {})
             geom = feat.get("geometry", {}).get("coordinates", [None, None, None])
-            quakes.append(
-                {
-                    "magnitude": props.get("mag"),
-                    "place": props.get("place", "Unknown location"),
-                    "time": _format_ts(props.get("time"), req.tz_name or "America/Los_Angeles"),
-                    "depth_km": geom[2] if len(geom) >= 3 else None,
-                }
-            )
+            quakes.append({"magnitude": props.get("mag"), "place": props.get("place", "Unknown location"), "time": _format_ts(props.get("time"), req.tz_name or "America/Los_Angeles"), "depth_km": geom[2] if len(geom) >= 3 else None})
         summary = "Recent earthquakes:\n" + "\n".join(f"- M{q['magnitude']} — {q['place']} ({q['time']})" for q in quakes)
         return {"source": "USGS", "earthquakes": quakes, "summary": summary, "result": summary}
-
     fb = await search_chain(f"recent earthquakes {req.location or req.query or 'worldwide'}", limit=4)
     if fb:
         summary = "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)
         return {"source": fb[0]["source"], "results": fb, "summary": summary, "result": summary}
-
     msg = "No recent quakes matched that."
     return {"earthquakes": [], "summary": msg, "result": msg}
 
@@ -1633,19 +1553,11 @@ async def lookup_business(
     if not target:
         msg = "Give me the name of the business or agency."
         return {"summary": msg, "result": msg}
-
     osm, search_results = await asyncio.gather(
-        _get_json(
-            "https://nominatim.openstreetmap.org/search",
-            params={"q": target, "format": "jsonv2", "addressdetails": 1, "extratags": 1, "limit": 3},
-        ),
+        _get_json("https://nominatim.openstreetmap.org/search", params={"q": target, "format": "jsonv2", "addressdetails": 1, "extratags": 1, "limit": 3}),
         search_chain(f"{target} address phone number email contact", limit=5),
     )
-
-    address = ""
-    phone = ""
-    email = ""
-    website = ""
+    address = phone = email = website = ""
     if isinstance(osm, list) and osm:
         top = osm[0]
         address = top.get("display_name", "")
@@ -1653,7 +1565,6 @@ async def lookup_business(
         phone = extratags.get("phone") or extratags.get("contact:phone") or ""
         email = extratags.get("email") or extratags.get("contact:email") or ""
         website = extratags.get("website") or extratags.get("contact:website") or ""
-
     found_emails: List[str] = [email] if email else []
     for r in search_results:
         blob = f"{r.get('title', '')} {r.get('snippet', '')}"
@@ -1664,7 +1575,6 @@ async def lookup_business(
             pm = re.search(r"(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}", blob)
             if pm:
                 phone = pm.group(0)
-
     parts = [f"Name: {target}"]
     if address:
         parts.append(f"Address: {address}")
@@ -1690,21 +1600,15 @@ async def lookup_media(
     if not q:
         msg = "Give me the band, song, album, or movie."
         return {"summary": msg, "result": msg}
-
     ql = q.lower()
     is_music = any(k in ql for k in ("album", "song", "songs", "tracklist", "band", "singer", "artist", "discography"))
     is_movie = any(k in ql for k in ("movie", "film", "actress", "actor", "cast", "character", "director", "scene"))
-
     if is_music and not is_movie:
         mb = await _get_json("https://musicbrainz.org/ws/2/release-group", params={"query": q, "fmt": "json", "limit": 5})
         if isinstance(mb, dict) and isinstance(mb.get("release-groups"), list) and mb["release-groups"]:
-            lines = []
-            for rg in mb["release-groups"][:5]:
-                artists = ", ".join(ac.get("name", "") for ac in rg.get("artist-credit", []) if isinstance(ac, dict) and ac.get("name"))
-                lines.append(f"- {rg.get('title', '')} ({rg.get('first-release-date') or 'n/a'}) by {artists or q}")
+            lines = [f"- {rg.get('title', '')} ({rg.get('first-release-date') or 'n/a'}) by {', '.join(ac.get('name', '') for ac in rg.get('artist-credit', []) if isinstance(ac, dict) and ac.get('name')) or q}" for rg in mb["release-groups"][:5]]
             summary = "\n".join(lines)
             return {"source": "MusicBrainz", "summary": summary, "result": summary}
-
     if is_movie and TMDB_API_KEY:
         cleaned_q = re.sub(r"\b(movie|film|who is the actress in|who played|character)\b", "", q, flags=re.I).strip() or q
         tmdb = await _get_json("https://api.themoviedb.org/3/search/movie", params={"api_key": TMDB_API_KEY, "query": cleaned_q})
@@ -1712,39 +1616,34 @@ async def lookup_media(
             m0 = tmdb["results"][0]
             summary = f"{m0.get('title')} ({m0.get('release_date', '')[:4]}): {m0.get('overview', '')}"
             return {"source": "TMDB", "summary": summary, "result": summary}
-
     if is_movie and OMDB_API_KEY:
         cleaned_q = re.sub(r"\b(movie|film|who is the actress in|who played|character)\b", "", q, flags=re.I).strip() or q
         omdb = await _get_json("https://www.omdbapi.com/", params={"apikey": OMDB_API_KEY, "t": cleaned_q})
         if isinstance(omdb, dict) and omdb.get("Response") == "True":
             summary = f"{omdb.get('Title')} ({omdb.get('Year')}): {omdb.get('Plot', '')}"
             return {"source": "OMDb", "summary": summary, "result": summary}
-
     fb = await search_chain(q, limit=4)
     if fb:
         summary = "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)
         return {"source": fb[0]["source"], "summary": summary, "result": summary}
-
     msg = f"Couldn't find media info for '{q}'."
     return {"summary": msg, "result": msg}
 
 
 # ==============================================================================
-# 14. DISTANCE & TRAVEL TIME (PARALLEL GEOCODE + FLIGHT + DRIVING)
+# 14. DISTANCE & TRAVEL TIME
 # ==============================================================================
 def _haversine_miles(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     r_miles = 3958.7613
     p1, p2 = math.radians(lat1), math.radians(lat2)
-    dp = math.radians(lat2 - lat1)
-    dl = math.radians(lon2 - lon1)
+    dp, dl = math.radians(lat2 - lat1), math.radians(lon2 - lon1)
     a = math.sin(dp / 2.0) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2.0) ** 2
     return 2.0 * r_miles * math.asin(math.sqrt(a))
 
 
 def _format_duration(seconds: float) -> str:
     total_mins = int(round(seconds / 60.0))
-    hours = total_mins // 60
-    mins = total_mins % 60
+    hours, mins = total_mins // 60, total_mins % 60
     return f"{hours} hr {mins} min" if hours else f"{mins} min"
 
 
@@ -1764,8 +1663,7 @@ async def get_distance(
     req: QueryRequest, x_api_key: Optional[str] = Header(default=None)
 ) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
-    origin = (req.origin or "").strip()
-    dest = (req.destination or "").strip()
+    origin, dest = (req.origin or "").strip(), (req.destination or "").strip()
     if not origin or not dest:
         m = re.search(r"(?:from|between)\s+(.+?)\s+(?:to|and)\s+(.+?)(?:\?|$|by\b)", req.query or "", flags=re.I)
         if m:
@@ -1773,31 +1671,22 @@ async def get_distance(
     if not origin or not dest:
         msg = "Need both a starting point and a destination."
         return {"summary": msg, "result": msg}
-
     g1, g2 = await asyncio.gather(_geocode_city(origin), _geocode_city(dest))
     if g1 and g2:
         straight_miles = round(_haversine_miles(g1[0], g1[1], g2[0], g2[1]), 1)
-        flight_sec = (straight_miles / 520.0) * 3600.0 + 1800.0
-        flight_str = _format_duration(flight_sec)
-
+        flight_str = _format_duration((straight_miles / 520.0) * 3600.0 + 1800.0)
         parts = [f"Straight-line distance from {origin} to {dest} is about {straight_miles:,.1f} miles (estimated flight time: {flight_str})."]
-
-        osrm_url = f"https://router.project-osrm.org/route/v1/driving/{g1[1]},{g1[0]};{g2[1]},{g2[0]}"
-        route = await _get_json(osrm_url, params={"overview": "false"})
+        route = await _get_json(f"https://router.project-osrm.org/route/v1/driving/{g1[1]},{g1[0]};{g2[1]},{g2[0]}", params={"overview": "false"})
         if isinstance(route, dict) and isinstance(route.get("routes"), list) and route["routes"]:
             r0 = route["routes"][0]
             drive_miles = round(float(r0.get("distance", 0.0)) / 1609.344, 1)
-            drive_sec = float(r0.get("duration", 0.0))
-            parts.append(f"Driving distance is about {drive_miles:,.1f} miles ({_format_duration(drive_sec)}).")
-
+            parts.append(f"Driving distance is about {drive_miles:,.1f} miles ({_format_duration(float(r0.get('duration', 0.0)))}).")
         msg = " ".join(parts)
         return {"summary": msg, "result": msg}
-
     fb = await search_chain(f"distance and travel time from {origin} to {dest}", limit=3)
     if fb:
         summary = "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)
         return {"summary": summary, "result": summary}
-
     msg = f"Couldn't figure out the distance between {origin} and {dest}."
     return {"summary": msg, "result": msg}
 
@@ -1814,65 +1703,9 @@ async def lookup_medication(
     if not drug:
         msg = "Which medication are you asking about?"
         return {"summary": msg, "result": msg}
-
     cleaned = re.sub(r"\b(medication|drug|medicine|pill|side effects|dosage|uses|for|what is)\b", "", drug, flags=re.I).strip() or drug
-    fda = await _get_json(
-        "https://api.fda.gov/drug/label.json",
-        params={"search": f'openfda.brand_name:"{cleaned}" OR openfda.generic_name:"{cleaned}"', "limit": 1},
-    )
+    fda = await _get_json("https://api.fda.gov/drug/label.json", params={"search": f'openfda.brand_name:"{cleaned}" OR openfda.generic_name:"{cleaned}"', "limit": 1})
     if isinstance(fda, dict) and isinstance(fda.get("results"), list) and fda["results"]:
         item = fda["results"][0]
         openfda = item.get("openfda", {})
-        brand = ", ".join(openfda.get("brand_name", [])[:2]) or cleaned
-        indications = _clean_html(" ".join(item.get("indications_and_usage", [])))[:300]
-        warnings = _clean_html(" ".join(item.get("warnings_and_precautions", item.get("warnings", []))))[:240]
-        parts = [f"{brand}:"]
-        if indications:
-            parts.append(f"Uses: {indications}")
-        if warnings:
-            parts.append(f"Warnings: {warnings}")
-        summary = " ".join(parts)
-        return {"source": "openFDA", "summary": summary, "result": summary}
-
-    fb = await search_chain(f"{cleaned} medication uses side effects", limit=3)
-    if fb:
-        summary = "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)
-        return {"source": fb[0]["source"], "summary": summary, "result": summary}
-
-    msg = f"No label info turned up for '{cleaned}'."
-    return {"summary": msg, "result": msg}
-
-
-@app.get("/health")
-async def health() -> Dict[str, Any]:
-    return {
-        "status": "ok",
-        "default_timezone": DEFAULT_TZ_NAME,
-        "routes": [
-            "/tools/get_quote",
-            "/tools/get_weather",
-            "/tools/log_call",
-            "/tools/get_usage",
-            "/tools/get_time",
-            "/tools/convert_units",
-            "/tools/web_search",
-            "/tools/read_article",
-            "/tools/get_news",
-            "/tools/get_sports_scores",
-            "/tools/get_price",
-            "/tools/get_fx",
-            "/tools/get_holidays",
-            "/tools/get_earthquakes",
-            "/tools/lookup_business",
-            "/tools/lookup_media",
-            "/tools/get_distance",
-            "/tools/lookup_medication",
-        ],
-    }
-
-
-if __name__ == "__main__":
-    import uvicorn
-
-    port = int(os.getenv("PORT", "8000"))
-    uvicorn.run(app, host="0.0.0.0", port=port)
+        brand = ", ".join(openfda.get("brand_name", [])[:2

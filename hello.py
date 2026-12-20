@@ -31,6 +31,7 @@ TOOL_API_KEY = os.getenv("TOOL_API_KEY", "").strip()
 DTMF_DELAY_SEC = float(os.getenv("DTMF_DELAY_SEC", "20.0"))
 DTMF_DIGIT = (os.getenv("DTMF_DIGIT", "1").strip()[:1] or "1")
 POST_DTMF_PAUSE_SEC = float(os.getenv("POST_DTMF_PAUSE_SEC", "7.0"))
+TOOL_TIMEOUT_SEC = float(os.getenv("TOOL_TIMEOUT_SEC", "4.5"))
 LA_TZ = ZoneInfo("America/Los_Angeles")
 
 _http_client: Optional[httpx.AsyncClient] = None
@@ -40,7 +41,7 @@ def _get_http_client() -> httpx.AsyncClient:
     global _http_client
     if _http_client is None or _http_client.is_closed:
         _http_client = httpx.AsyncClient(
-            timeout=8.0,
+            timeout=TOOL_TIMEOUT_SEC,
             limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
         )
     return _http_client
@@ -48,8 +49,12 @@ def _get_http_client() -> httpx.AsyncClient:
 
 def _build_system_instructions() -> str:
     now_la = datetime.now(LA_TZ).strftime("%A, %B %d, %Y at %I:%M %p %Z")
-    return f"""You are Kore, a laid-back, natural phone assistant talking to someone on a call.
+    return f"""You are Cora, a laid-back, natural phone assistant talking to someone on a call.
 Current California time: {now_la}. Always use America/Los_Angeles time unless the caller asks for another place.
+
+Identity & loop rules:
+- Your name is Cora. If asked who you are or what your name is, say your name is Cora.
+- Make at most one tool call per question. If a tool returns no data, times out, or says it couldn't find the answer, immediately tell the caller in one short sentence and stop—never keep retrying silently.
 
 Style rules:
 - Talk casual and direct, like a real person on the phone.
@@ -76,13 +81,16 @@ async def _post_tool(path: str, payload: dict) -> str:
         headers["x-api-key"] = TOOL_API_KEY
     try:
         client = _get_http_client()
-        resp = await client.post(url, json=payload, headers=headers)
+        resp = await asyncio.wait_for(
+            client.post(url, json=payload, headers=headers),
+            timeout=TOOL_TIMEOUT_SEC,
+        )
         resp.raise_for_status()
         data = resp.json()
         if isinstance(data, dict):
             return str(data.get("result") or data.get("summary") or data)
         return str(data)
-    except httpx.TimeoutException as exc:
+    except (asyncio.TimeoutError, httpx.TimeoutException) as exc:
         logger.warning("Tool call to %s timed out: %s", path, exc)
         return "Couldn't pull that info right now."
     except httpx.HTTPStatusError as exc:
@@ -94,7 +102,7 @@ async def _post_tool(path: str, payload: dict) -> str:
         return "Couldn't pull that info right now."
 
 
-class KorePhoneAgent(Agent):
+class CoraPhoneAgent(Agent):
     def __init__(self) -> None:
         super().__init__(instructions=_build_system_instructions())
 
@@ -283,7 +291,7 @@ async def entrypoint(ctx: JobContext) -> None:
 
     ctx.add_shutdown_callback(_log_usage)
 
-    await session.start(agent=KorePhoneAgent(), room=ctx.room)
+    await session.start(agent=CoraPhoneAgent(), room=ctx.room)
     dtmf_sent = await dtmf_task
     if dtmf_sent:
         await asyncio.sleep(max(0.0, POST_DTMF_PAUSE_SEC))

@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import os
 import time
@@ -78,7 +79,9 @@ Style rules:
 - For distances or travel times between two cities or places, always call get_distance.
 - For general lookups, call web_lookup.
 - For call usage totals, call get_usage.
-- For email or texts, say they aren't hooked up yet.
+- To check or read Gmail messages, call read_emails.
+- To send an email, call send_email.
+- To send a text message, call send_sms.
 - Keep confirmations brief (under 6 words) and only ask once; if audio is unclear, run the lookup and give the closest match without stalling.
 - When calling lookup_business, include the city and state whenever mentioned so the lookup stays accurate.
 """
@@ -115,7 +118,7 @@ async def _post_tool(path: str, payload: dict) -> str:
             logger.warning("Slow tool call %s took %.1f ms", path, elapsed_ms)
         resp.raise_for_status()
         raw_text = resp.text
-        data = await asyncio.to_thread(lambda: __import__("json").loads(raw_text) if raw_text else {})
+        data = await asyncio.to_thread(lambda: json.loads(raw_text) if raw_text else {})
         return await asyncio.to_thread(_format_tool_payload, data, MAX_TOOL_RESULT_CHARS)
     except (asyncio.TimeoutError, httpx.TimeoutException) as exc:
         logger.warning("Tool call to %s timed out: %s", path, exc)
@@ -228,13 +231,18 @@ class CoraPhoneAgent(Agent):
         return await _post_tool("/tools/get_usage", {})
 
     @function_tool
-    async def read_emails(self, context: RunContext, max_results: int = 5) -> str:
-        """Check email status."""
-        return await _post_tool("/tools/read_emails", {"max_results": max_results})
+    async def read_emails(self, context: RunContext, max_results: int = 5, query: str = "") -> str:
+        """Read recent Gmail messages or search inbox."""
+        return await _post_tool("/tools/read_emails", {"max_results": max_results, "query": query})
+
+    @function_tool
+    async def send_email(self, context: RunContext, to: str, subject: str, body: str) -> str:
+        """Send an email via Gmail."""
+        return await _post_tool("/tools/send_email", {"to": to, "subject": subject, "body": body})
 
     @function_tool
     async def send_sms(self, context: RunContext, phone: str, message: str) -> str:
-        """Check text messaging status."""
+        """Send a text message."""
         return await _post_tool("/tools/send_sms", {"phone": phone, "message": message})
 
 

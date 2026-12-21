@@ -1756,6 +1756,121 @@ async def get_earthquakes(
 
 
 EMAIL_REGEX = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
+PHONE_REGEX = re.compile(r"(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}")
+STREET_ADDR_REGEX = re.compile(
+    r"\b\d{1,6}\s+(?:[NSEW]\.?\s+)?[A-Za-z0-9][A-Za-z0-9\.\'\s\-]{1,42}?"
+    r"\s+(?:St|Street|Ave|Avenue|Rd|Road|Blvd|Boulevard|Dr|Drive|Ln|Lane|Ct|Court|Way|Hwy|Highway|Pkwy|Parkway|Pl|Place|Cir|Circle|Ter|Terrace|Sq|Square|Loop|Pike|Route|Rte|Ste|Suite)\.?"
+    r"(?:\s*(?:#|Ste\.?|Suite|Unit|Apt\.?)\s*[A-Za-z0-9\-]+)?"
+    r"(?:,\s*[A-Za-z\.\s]{2,30})?"
+    r"(?:,\s*[A-Z]{2}(?:\s+\d{5}(?:-\d{4})?)?)?",
+    re.I,
+)
+
+
+def _business_query_variants(query: str) -> List[str]:
+    q = (query or "").strip()
+    variants = [q] if q else []
+    ql = q.lower()
+    if "millersberg" in ql:
+        variants.append(re.sub(r"millersberg", "Millersburg", q, flags=re.I))
+    elif "millersburg" in ql:
+        variants.append(re.sub(r"millersburg", "Millersberg", q, flags=re.I))
+    deduped: List[str] = []
+    for v in variants:
+        if v and v not in deduped:
+            deduped.append(v)
+    return deduped
+
+
+def _format_photon_address(props: Dict[str, Any]) -> str:
+    street_parts = [str(props.get("housenumber") or "").strip(), str(props.get("street") or "").strip()]
+    street = " ".join(p for p in street_parts if p).strip()
+    city = str(props.get("city") or props.get("town") or props.get("village") or "").strip()
+    state = str(props.get("state") or "").strip()
+    postcode = str(props.get("postcode") or "").strip()
+    city_state = ", ".join(p for p in [city, state] if p).strip()
+    if postcode:
+        city_state = f"{city_state} {postcode}".strip() if city_state else postcode
+    parts = [p for p in [street, city_state] if p]
+    if parts:
+        return ", ".join(parts)
+    name = str(props.get("name") or "").strip()
+    fallback = ", ".join(p for p in [name, city, state, postcode] if p)
+    return fallback
+
+
+async def _lookup_nominatim(query: str) -> Dict[str, str]:
+    osm = await _get_json(
+        "https://nominatim.openstreetmap.org/search",
+        params={"q": query, "format": "jsonv2", "addressdetails": 1, "extratags": 1, "limit": 3},
+        timeout=TIMEOUT_SEC,
+    )
+    if isinstance(osm, list) and osm:
+        top = osm[0]
+        extratags = top.get("extratags") or {}
+        return {
+            "address": str(top.get("display_name") or "").strip(),
+            "phone": str(extratags.get("phone") or extratags.get("contact:phone") or "").strip(),
+            "email": str(extratags.get("email") or extratags.get("contact:email") or "").strip(),
+            "website": str(extratags.get("website") or extratags.get("contact:website") or "").strip(),
+            "source": "Nominatim",
+        }
+    return {}
+
+
+async def _lookup_photon(query: str) -> Dict[str, str]:
+    data = await _get_json(
+        "https://photon.komoot.io/api/",
+        params={"q": query, "limit": 3, "lang": "en"},
+        timeout=TIMEOUT_SEC,
+    )
+    features = (data or {}).get("features") if isinstance(data, dict) else None
+    if isinstance(features, list) and features:
+        for feat in features:
+            props = (feat or {}).get("properties") or {}
+            addr = _format_photon_address(props)
+            if addr:
+                return {"address": addr, "source": "Photon"}
+    return {}
+
+
+async def _lookup_census(query: str) -> Dict[str, str]:
+    data = await _get_json(
+        "https://geocoding.geo.census.gov/geocoder/locations/onelineaddress",
+        params={"address": query, "benchmark": "Public_AR_Current", "format": "json"},
+        timeout=TIMEOUT_SEC,
+    )
+    matches = (((data or {}).get("result") or {}).get("addressMatches") if isinstance(data, dict) else None)
+    if isinstance(matches, list) and matches:
+        matched_addr = str((matches[0] or {}).get("matchedAddress") or "").strip()
+        if matched_addr:
+            return {"address": matched_addr, "source": "US Census Geocoder"}
+    return {}
+
+
+async def _lookup_open_meteo_place(query: str) -> Dict[str, str]:
+    data = await _get_json(
+        "https://geocoding-api.open-meteo.com/v1/search",
+        params={"name": query, "count": 1, "language": "en", "format": "json"},
+        timeout=TIMEOUT_SEC,
+    )
+    results = (data or {}).get("results") if isinstance(data, dict) else None
+    if isinstance(results, list) and results:
+        top = results[0] or {}
+        label = ", ".join(p for p in [top.get("name"), top.get("admin1"), top.get("country")] if p)
+        if label:
+            return {"address": label, "source": "Open-Meteo Geocoding"}
+    return {}
+
+
+def _extract_address_from_snippets(results: List[Dict[str, str]]) -> str:
+    for r in results:
+        blob = f"{r.get('title', '')} {r.get('snippet', '')}"
+        for m in STREET_ADDR_REGEX.finditer(blob):
+            candidate = re.sub(r"\s+", " ", m.group(0)).strip(" ,.-")
+            if len(candidate) >= 12 and any(ch.isalpha() for ch in candidate):
+                return candidate
+    return ""
 
 
 @app.post("/tools/lookup_business")
@@ -1767,18 +1882,48 @@ async def lookup_business(
     if not target:
         msg = "Give me the name of the business or agency."
         return {"summary": msg, "result": msg}
-    osm, search_results = await asyncio.gather(
-        _get_json("https://nominatim.openstreetmap.org/search", params={"q": target, "format": "jsonv2", "addressdetails": 1, "extratags": 1, "limit": 3}),
-        search_chain(f"{target} address phone number email contact", limit=5),
-    )
+
+    variants = _business_query_variants(target)
+    primary_q = variants[0]
+    alt_q = variants[1] if len(variants) > 1 else ""
+
+    tasks: List[Any] = [
+        _lookup_nominatim(primary_q),
+        _lookup_photon(primary_q),
+        _lookup_census(primary_q),
+        _lookup_open_meteo_place(primary_q),
+        search_chain(f"{primary_q} address phone number email contact", limit=5),
+    ]
+    if alt_q:
+        tasks.extend([_lookup_nominatim(alt_q), _lookup_photon(alt_q)])
+
+    gathered = await asyncio.gather(*tasks, return_exceptions=True)
+
+    nom_res = gathered[0] if isinstance(gathered[0], dict) else {}
+    photon_res = gathered[1] if isinstance(gathered[1], dict) else {}
+    census_res = gathered[2] if isinstance(gathered[2], dict) else {}
+    om_res = gathered[3] if isinstance(gathered[3], dict) else {}
+    search_results = gathered[4] if isinstance(gathered[4], list) else []
+    alt_nom = gathered[5] if alt_q and len(gathered) > 5 and isinstance(gathered[5], dict) else {}
+    alt_photon = gathered[6] if alt_q and len(gathered) > 6 and isinstance(gathered[6], dict) else {}
+
+    sources_used: List[str] = []
     address = phone = email = website = ""
-    if isinstance(osm, list) and osm:
-        top = osm[0]
-        address = top.get("display_name", "")
-        extratags = top.get("extratags") or {}
-        phone = extratags.get("phone") or extratags.get("contact:phone") or ""
-        email = extratags.get("email") or extratags.get("contact:email") or ""
-        website = extratags.get("website") or extratags.get("contact:website") or ""
+
+    for hit in (nom_res, alt_nom, photon_res, alt_photon, census_res, om_res):
+        if not hit:
+            continue
+        if not address and hit.get("address"):
+            address = hit["address"]
+            if hit.get("source") and hit["source"] not in sources_used:
+                sources_used.append(hit["source"])
+        if not phone and hit.get("phone"):
+            phone = hit["phone"]
+        if not email and hit.get("email"):
+            email = hit["email"]
+        if not website and hit.get("website"):
+            website = hit["website"]
+
     found_emails: List[str] = [email] if email else []
     for r in search_results:
         blob = f"{r.get('title', '')} {r.get('snippet', '')}"
@@ -1786,9 +1931,20 @@ async def lookup_business(
             if not match.lower().endswith((".png", ".jpg", ".jpeg", ".gif", ".webp")) and match not in found_emails:
                 found_emails.append(match)
         if not phone:
-            pm = re.search(r"(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}", blob)
+            pm = PHONE_REGEX.search(blob)
             if pm:
                 phone = pm.group(0)
+        if not website and r.get("url"):
+            website = str(r.get("url") or "").strip()
+
+    if not address and search_results:
+        snippet_addr = _extract_address_from_snippets(search_results)
+        if snippet_addr:
+            address = snippet_addr
+            src = str((search_results[0] or {}).get("source") or "web_search")
+            if src not in sources_used:
+                sources_used.append(src)
+
     parts = [f"Name: {target}"]
     if address:
         parts.append(f"Address: {address}")
@@ -1798,8 +1954,20 @@ async def lookup_business(
         parts.append(f"Email: {', '.join(found_emails[:3])}")
     if website:
         parts.append(f"Website: {website}")
+    if sources_used:
+        parts.append(f"Sources: {', '.join(sources_used)}")
+
     summary = "\n".join(parts)
-    return {"query": target, "address": address, "phone": phone, "emails": found_emails[:3], "summary": summary, "result": summary}
+    return {
+        "query": target,
+        "address": address,
+        "phone": phone,
+        "emails": found_emails[:3],
+        "website": website,
+        "sources": sources_used,
+        "summary": summary,
+        "result": summary,
+    }
 
 
 @app.post("/tools/lookup_media")

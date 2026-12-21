@@ -114,13 +114,18 @@ async def _post_tool(path: str, payload: dict) -> str:
     if TOOL_API_KEY:
         headers["x-api-key"] = TOOL_API_KEY
     try:
+        req_start = time.monotonic()
         client = _get_http_client()
         resp = await asyncio.wait_for(
             client.post(url, json=payload, headers=headers),
             timeout=TOOL_TIMEOUT_SEC,
         )
+        elapsed_ms = (time.monotonic() - req_start) * 1000.0
+        if elapsed_ms > 1500.0:
+            logger.warning("Slow tool call %s took %.1f ms", path, elapsed_ms)
         resp.raise_for_status()
-        data = await asyncio.to_thread(resp.json)
+        raw_text = resp.text
+        data = await asyncio.to_thread(lambda: __import__("json").loads(raw_text) if raw_text else {})
         return await asyncio.to_thread(_format_tool_payload, data, MAX_TOOL_RESULT_CHARS)
     except (asyncio.TimeoutError, httpx.TimeoutException) as exc:
         logger.warning("Tool call to %s timed out: %s", path, exc)
@@ -354,7 +359,16 @@ async def entrypoint(ctx: JobContext) -> None:
         _http_client = None
         _http_client_loop = None
 
-    ctx.add_shutdown_callback(_log_usage)
+    async def _on_shutdown() -> None:
+        if not dtmf_task.done():
+            dtmf_task.cancel()
+            try:
+                await dtmf_task
+            except BaseException:
+                pass
+        await _log_usage()
+
+    ctx.add_shutdown_callback(_on_shutdown)
 
     start_kwargs = {"agent": CoraPhoneAgent(), "room": ctx.room}
     if RoomOutputOptions is not None:
@@ -365,14 +379,23 @@ async def entrypoint(ctx: JobContext) -> None:
     await session.start(**start_kwargs)
     _set_room_audio_output(session, False)
 
-    dtmf_sent = await dtmf_task
+    try:
+        dtmf_sent = await dtmf_task
+    except asyncio.CancelledError:
+        dtmf_sent = False
     if dtmf_sent:
         await asyncio.sleep(max(0.0, POST_DTMF_PAUSE_SEC))
 
     _set_room_audio_output(session, True)
-    await session.generate_reply(
-        instructions="Greet the caller casually in one short sentence. Never say 'How may I help you today?' or 'How may I assist you today?'."
-    )
+    try:
+        await asyncio.wait_for(
+            session.generate_reply(
+                instructions="Greet the caller casually in one short sentence. Never say 'How may I help you today?' or 'How may I assist you today?'."
+            ),
+            timeout=8.0,
+        )
+    except asyncio.TimeoutError:
+        logger.warning("Initial greeting timed out; continuing live session.")
 
 
 if __name__ == "__main__":

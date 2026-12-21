@@ -32,6 +32,7 @@ DTMF_DELAY_SEC = float(os.getenv("DTMF_DELAY_SEC", "20.0"))
 DTMF_DIGIT = (os.getenv("DTMF_DIGIT", "1").strip()[:1] or "1")
 POST_DTMF_PAUSE_SEC = float(os.getenv("POST_DTMF_PAUSE_SEC", "7.0"))
 TOOL_TIMEOUT_SEC = float(os.getenv("TOOL_TIMEOUT_SEC", "4.5"))
+MAX_TOOL_RESULT_CHARS = int(os.getenv("MAX_TOOL_RESULT_CHARS", "1200"))
 LA_TZ = ZoneInfo("America/Los_Angeles")
 
 _http_client: Optional[httpx.AsyncClient] = None
@@ -81,6 +82,18 @@ Style rules:
 """
 
 
+def _format_tool_payload(data: object, max_chars: int) -> str:
+    if isinstance(data, dict):
+        raw = data.get("result") or data.get("summary") or data
+    else:
+        raw = data
+    text = raw if isinstance(raw, str) else str(raw)
+    text = " ".join(text.split())
+    if len(text) > max_chars:
+        return text[:max_chars].rsplit(" ", 1)[0] + "..."
+    return text
+
+
 async def _post_tool(path: str, payload: dict) -> str:
     if not TOOL_SERVER_URL:
         return "Live lookup isn't set up right now."
@@ -96,9 +109,7 @@ async def _post_tool(path: str, payload: dict) -> str:
         )
         resp.raise_for_status()
         data = await asyncio.to_thread(resp.json)
-        if isinstance(data, dict):
-            return str(data.get("result") or data.get("summary") or data)
-        return str(data)
+        return await asyncio.to_thread(_format_tool_payload, data, MAX_TOOL_RESULT_CHARS)
     except (asyncio.TimeoutError, httpx.TimeoutException) as exc:
         logger.warning("Tool call to %s timed out: %s", path, exc)
         return "Couldn't pull that info right now."

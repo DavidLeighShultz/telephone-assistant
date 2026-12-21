@@ -35,15 +35,22 @@ TOOL_TIMEOUT_SEC = float(os.getenv("TOOL_TIMEOUT_SEC", "4.5"))
 LA_TZ = ZoneInfo("America/Los_Angeles")
 
 _http_client: Optional[httpx.AsyncClient] = None
+_http_client_loop: Optional[asyncio.AbstractEventLoop] = None
 
 
 def _get_http_client() -> httpx.AsyncClient:
-    global _http_client
-    if _http_client is None or _http_client.is_closed:
+    global _http_client, _http_client_loop
+    current_loop = asyncio.get_running_loop()
+    if (
+        _http_client is None
+        or _http_client.is_closed
+        or _http_client_loop is not current_loop
+    ):
         _http_client = httpx.AsyncClient(
             timeout=TOOL_TIMEOUT_SEC,
             limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
         )
+        _http_client_loop = current_loop
     return _http_client
 
 
@@ -88,7 +95,7 @@ async def _post_tool(path: str, payload: dict) -> str:
             timeout=TOOL_TIMEOUT_SEC,
         )
         resp.raise_for_status()
-        data = resp.json()
+        data = await asyncio.to_thread(resp.json)
         if isinstance(data, dict):
             return str(data.get("result") or data.get("summary") or data)
         return str(data)
@@ -293,8 +300,11 @@ async def entrypoint(ctx: JobContext) -> None:
         logged = True
         elapsed_min = max(0.0, (time.monotonic() - start_ts) / 60.0)
         await _post_tool("/tools/log_call", {"minutes": round(elapsed_min, 4)})
+        global _http_client, _http_client_loop
         if _http_client is not None and not _http_client.is_closed:
             await _http_client.aclose()
+        _http_client = None
+        _http_client_loop = None
 
     ctx.add_shutdown_callback(_log_usage)
 

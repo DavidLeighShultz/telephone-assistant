@@ -244,11 +244,9 @@ def _extract_message_body(payload: Dict[str, Any]) -> str:
         if nested:
             plain_parts.append(nested)
     if plain_parts:
-        return "
-".join(plain_parts).strip()
+        return "\n".join(plain_parts).strip()
     if html_parts:
-        return "
-".join(html_parts).strip()
+        return "\n".join(html_parts).strip()
     return ""
 
 
@@ -785,8 +783,7 @@ async def read_emails(
         })
         lines.append(f"- [{msg_id}] From: {sender} | Subject: {subject} | {snippet or body_text[:180]}")
 
-    summary = "
-".join(lines) if lines else "No matching emails found."
+    summary = "\n".join(lines) if lines else "No matching emails found."
     return {"messages": messages_out, "result": summary}
 
 

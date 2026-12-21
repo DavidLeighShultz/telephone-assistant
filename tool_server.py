@@ -300,7 +300,7 @@ async def _get_text(
 
 
 def _clean_html(text: str) -> str:
-    cleaned = re.sub(r"<(script|style|noscript)[^>]*>.*?</>", " ", text or "", flags=re.S | re.I)
+    cleaned = re.sub(r"<(script|style|noscript)[^>]*>.*?</\1>", " ", text or "", flags=re.S | re.I)
     cleaned = re.sub(r"<[^>]+>", " ", cleaned)
     cleaned = unescape(cleaned)
     return re.sub(r"\s+", " ", cleaned).strip()
@@ -310,20 +310,19 @@ def _extract_article_text(html: str, max_chars: int = 3500) -> str:
     if not html:
         return ""
     body = re.sub(
-        r"<(script|style|noscript|nav|header|footer|aside)[^>]*>.*?</>",
+        r"<(script|style|noscript|nav|header|footer|aside)[^>]*>.*?</\1>",
         " ",
         html,
         flags=re.S | re.I,
     )
     chunks: List[str] = []
-    for match in re.finditer(r"<(h[1-4]|li|tr|p)[^>]*>(.*?)</>", body, flags=re.S | re.I):
+    for match in re.finditer(r"<(h[1-4]|li|tr|p)[^>]*>(.*?)</\1>", body, flags=re.S | re.I):
         tag = match.group(1).lower()
         txt = _clean_html(match.group(2))
         if not txt:
             continue
         if tag.startswith("h") and len(txt) >= 4:
-            chunks.append(f"
-## {txt}")
+            chunks.append(f"\n## {txt}")
         elif tag == "li" and len(txt) >= 8:
             chunks.append(f"- {txt}")
         elif tag == "tr" and len(txt) >= 10:
@@ -331,8 +330,7 @@ def _extract_article_text(html: str, max_chars: int = 3500) -> str:
         elif tag == "p" and len(txt) >= 25:
             chunks.append(txt)
     if chunks:
-        return "
-".join(chunks)[:max_chars].strip()
+        return "\n".join(chunks)[:max_chars].strip()
     return _clean_html(body)[:max_chars].strip()
 
 
@@ -1019,8 +1017,7 @@ async def web_search(
         msg = f"Nothing came back for '{req.query}'."
         return {"results": [], "summary": msg, "result": msg}
     lines = [f"- {r['title']}: {r['snippet']}" for r in results[:3]]
-    summary = "
-".join(lines)
+    summary = "\n".join(lines)
     return {"results": results, "source": results[0]["source"], "summary": summary, "result": summary}
 
 
@@ -1045,10 +1042,7 @@ async def _fetch_jina_reader(url: str) -> str:
     if not md:
         return ""
     cleaned = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", md)
-    cleaned = re.sub(r"
-{3,}", "
-
-", cleaned).strip()
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
     return cleaned[:4500].strip()
 
 
@@ -1137,8 +1131,7 @@ def _filter_schedule_for_scope(raw_text: str, query_low: str, today_et: datetime
     want_tomorrow = "tomorrow" in query_low
     want_today = "today" in query_low and not want_tomorrow
     if not want_today and not want_tomorrow:
-        return "
-".join(lines[:36])
+        return "\n".join(lines[:36])
 
     target_labels = ["tomorrow", tomorrow_label] if want_tomorrow else ["today", today_label]
     selected: List[str] = []
@@ -1161,9 +1154,7 @@ def _filter_schedule_for_scope(raw_text: str, query_low: str, today_et: datetime
             if len(selected) >= 14:
                 break
 
-    return "
-".join(selected) if selected else "
-".join(lines[:28])
+    return "\n".join(selected) if selected else "\n".join(lines[:28])
 
 
 async def _fetch_potus_schedule(query: str = "") -> Optional[Dict[str, Any]]:
@@ -1187,8 +1178,7 @@ async def _fetch_potus_schedule(query: str = "") -> Optional[Dict[str, Any]]:
 
     fb = await search_chain(f"President Trump schedule {now_et.strftime('%B %d, %Y')} {tomorrow_et.strftime('%B %d, %Y')}", limit=3)
     if fb:
-        summary = "
-".join(f"- {r['title']}: {r['snippet']}" for r in fb)
+        summary = "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)
         return {"category": "politics", "source": fb[0]["source"], "summary": summary, "result": summary}
     return None
 
@@ -1238,8 +1228,7 @@ async def get_news(
     if any(k in ql for k in ("federal reserve", "fomc", "powell", "interest rate", "rate cut", "rate hike", "central bank", "fed ")):
         src_name, items = await _fetch_feeds_merged(FED_NEWS_FEEDS, per_feed=3, total_limit=6)
         if items:
-            summary = "
-".join(f"- {i['title']} [{i.get('source', '')}] ({i['link']})" for i in items)
+            summary = "\n".join(f"- {i['title']} [{i.get('source', '')}] ({i['link']})" for i in items)
             return {"category": "fed", "source": src_name, "items": items, "summary": summary, "result": summary}
 
     if not cat:
@@ -1265,8 +1254,7 @@ async def get_news(
             gn_items = _parse_rss_items(gn_xml or "", limit=3)
             combined = yf_items + [i for i in gn_items if i["title"] not in {x["title"] for x in yf_items}]
             if combined:
-                summary = "
-".join(f"- {i['title']} ({i['link']})" for i in combined[:6])
+                summary = "\n".join(f"- {i['title']} ({i['link']})" for i in combined[:6])
                 return {"category": "markets", "symbol": sym, "source": f"Yahoo Finance & Stock News ({sym})", "items": combined[:6], "summary": summary, "result": summary}
 
     if cat == "markets" and FINNHUB_API_KEY:
@@ -1274,22 +1262,19 @@ async def get_news(
         if isinstance(fin_news, list) and fin_news:
             items = [{"title": n.get("headline", ""), "summary": _clean_html(n.get("summary", ""))[:220], "published": _format_ts(n.get("datetime")), "link": n.get("url", "")} for n in fin_news[:5] if n.get("headline")]
             if items:
-                summary = "
-".join(f"- {i['title']} ({i['link']})" for i in items)
+                summary = "\n".join(f"- {i['title']} ({i['link']})" for i in items)
                 return {"category": "markets", "source": "Finnhub", "items": items, "summary": summary, "result": summary}
 
     if cat == "markets":
         src_name, items = await _fetch_feeds_merged(MARKET_NEWS_FEEDS, per_feed=2, total_limit=6)
         if items:
-            summary = "
-".join(f"- {i['title']} [{i.get('source', '')}] ({i['link']})" for i in items)
+            summary = "\n".join(f"- {i['title']} [{i.get('source', '')}] ({i['link']})" for i in items)
             return {"category": "markets", "source": src_name, "items": items, "summary": summary, "result": summary}
 
     if cat == "space":
         src_name, items = await _fetch_feeds_merged(SPACE_NEWS_FEEDS, per_feed=3, total_limit=5)
         if items:
-            summary = "
-".join(f"- {i['title']} ({i['link']})" for i in items)
+            summary = "\n".join(f"- {i['title']} ({i['link']})" for i in items)
             return {"category": "space", "source": src_name, "items": items, "summary": summary, "result": summary}
 
     if cat == "local":
@@ -1298,8 +1283,7 @@ async def get_news(
         xml_text = await _get_text(gn_url, timeout=FEED_TIMEOUT_SEC)
         items = _parse_rss_items(xml_text or "", limit=5)
         if items:
-            summary = "
-".join(f"- {i['title']} ({i['link']})" for i in items)
+            summary = "\n".join(f"- {i['title']} ({i['link']})" for i in items)
             return {"category": "local", "location": local_q, "source": "Google News RSS", "items": items, "summary": summary, "result": summary}
 
     if cat == "politics":
@@ -1309,26 +1293,22 @@ async def get_news(
             xml_text = await _get_text(gn_url, timeout=FEED_TIMEOUT_SEC)
             q_items = _parse_rss_items(xml_text or "", limit=5)
             if q_items:
-                summary = "
-".join(f"- {i['title']} ({i['link']})" for i in q_items)
+                summary = "\n".join(f"- {i['title']} ({i['link']})" for i in q_items)
                 return {"category": "politics", "source": "Google News RSS", "items": q_items, "summary": summary, "result": summary}
 
         src_name, items = await _fetch_feeds_merged(POLITICS_NEWS_FEEDS, per_feed=2, total_limit=6)
         if items:
-            summary = "
-".join(f"- {i['title']} [{i.get('source', '')}] ({i['link']})" for i in items)
+            summary = "\n".join(f"- {i['title']} [{i.get('source', '')}] ({i['link']})" for i in items)
             return {"category": "politics", "source": src_name, "items": items, "summary": summary, "result": summary}
 
     src_name, items = await _fetch_feeds_merged(GENERAL_NEWS_FEEDS, per_feed=2, total_limit=6)
     if items:
-        summary = "
-".join(f"- {i['title']} [{i.get('source', '')}] ({i['link']})" for i in items)
+        summary = "\n".join(f"- {i['title']} [{i.get('source', '')}] ({i['link']})" for i in items)
         return {"category": cat, "source": src_name, "items": items, "summary": summary, "result": summary}
 
     fb = await search_chain(f"{q or 'latest news'} news headlines", limit=4)
     if fb:
-        summary = "
-".join(f"- {r['title']}: {r['snippet']} ({r['url']})" for r in fb)
+        summary = "\n".join(f"- {r['title']}: {r['snippet']} ({r['url']})" for r in fb)
         return {"category": cat, "source": fb[0]["source"], "items": fb, "summary": summary, "result": summary}
 
     msg = "Couldn't pull fresh headlines right now."
@@ -1621,9 +1601,7 @@ async def get_sports_scores(
             for ev in events:
                 collected.append(_format_espn_event(ev, req.tz_name)[0])
     if collected:
-        summary = f"{league.upper()} scores:
-" + "
-".join(f"- {ln}" for ln in collected[:10])
+        summary = f"{league.upper()} scores:\n" + "\n".join(f"- {ln}" for ln in collected[:10])
         _ttl_cache_set(_SPORTS_CACHE, cache_key, (time.monotonic(), summary), _SPORTS_CACHE_MAX)
         return {"league": league, "source": "ESPN", "scores": collected[:10], "summary": summary, "result": summary}
 
@@ -1635,8 +1613,7 @@ async def get_sports_scores(
             if any(term in f"{it.get('title', '')} {it.get('summary', '')}".lower() for term in match_terms)
         ]
         if matched_rss:
-            summary = "
-".join(f"- {it['title']}: {it.get('summary', '')}" for it in matched_rss[:4])
+            summary = "\n".join(f"- {it['title']}: {it.get('summary', '')}" for it in matched_rss[:4])
             _ttl_cache_set(_SPORTS_CACHE, cache_key, (time.monotonic(), summary), _SPORTS_CACHE_MAX)
             return {"league": league, "source": "Sports RSS", "summary": summary, "result": summary}
 
@@ -1649,8 +1626,7 @@ async def get_sports_scores(
     )
     fb = await search_chain(score_query, limit=4)
     if fb:
-        summary = "
-".join(f"- {r['title']}: {r['snippet']}" for r in fb)
+        summary = "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)
         _ttl_cache_set(_SPORTS_CACHE, cache_key, (time.monotonic(), summary), _SPORTS_CACHE_MAX)
         return {"league": league, "source": fb[0]["source"], "summary": summary, "result": summary}
 
@@ -1680,8 +1656,7 @@ async def get_price(
         search_q = f"{item} current price USD"
     hits = await search_chain(search_q, limit=5)
     if hits:
-        summary = "
-".join(f"- {h['title']}: {h['snippet']}" for h in hits[:4])
+        summary = "\n".join(f"- {h['title']}: {h['snippet']}" for h in hits[:4])
         return {"item": item, "source": hits[0]["source"], "results": hits, "summary": summary, "result": summary}
     msg = f"Couldn't find current pricing for '{item}' right now."
     return {"item": item, "summary": msg, "result": msg}
@@ -1744,9 +1719,7 @@ async def get_holidays(
     data = await _get_json(f"https://nagerholidays.com/api/v4/Holidays/{country}/{year}")
     if isinstance(data, list) and data:
         holidays = [{"date": h.get("date"), "name": h.get("name"), "types": h.get("holidayTypes", [])} for h in data]
-        summary = f"{country} holidays in {year}:
-" + "
-".join(f"- {h['date']}: {h['name']}" for h in holidays[:12])
+        summary = f"{country} holidays in {year}:\n" + "\n".join(f"- {h['date']}: {h['name']}" for h in holidays[:12])
         return {"country": country, "year": year, "source": "Nager.Date v4", "holidays": holidays, "summary": summary, "result": summary}
     msg = f"No holiday dates found for {country} in {year}."
     return {"country": country, "year": year, "holidays": [], "summary": msg, "result": msg}
@@ -1772,14 +1745,11 @@ async def get_earthquakes(
             props = feat.get("properties", {})
             geom = feat.get("geometry", {}).get("coordinates", [None, None, None])
             quakes.append({"magnitude": props.get("mag"), "place": props.get("place", "Unknown location"), "time": _format_ts(props.get("time"), req.tz_name or "America/Los_Angeles"), "depth_km": geom[2] if len(geom) >= 3 else None})
-        summary = "Recent earthquakes:
-" + "
-".join(f"- M{q['magnitude']} — {q['place']} ({q['time']})" for q in quakes)
+        summary = "Recent earthquakes:\n" + "\n".join(f"- M{q['magnitude']} — {q['place']} ({q['time']})" for q in quakes)
         return {"source": "USGS", "earthquakes": quakes, "summary": summary, "result": summary}
     fb = await search_chain(f"recent earthquakes {req.location or req.query or 'worldwide'}", limit=4)
     if fb:
-        summary = "
-".join(f"- {r['title']}: {r['snippet']}" for r in fb)
+        summary = "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)
         return {"source": fb[0]["source"], "results": fb, "summary": summary, "result": summary}
     msg = "No recent quakes matched that."
     return {"earthquakes": [], "summary": msg, "result": msg}
@@ -1828,8 +1798,7 @@ async def lookup_business(
         parts.append(f"Email: {', '.join(found_emails[:3])}")
     if website:
         parts.append(f"Website: {website}")
-    summary = "
-".join(parts)
+    summary = "\n".join(parts)
     return {"query": target, "address": address, "phone": phone, "emails": found_emails[:3], "summary": summary, "result": summary}
 
 
@@ -1849,8 +1818,7 @@ async def lookup_media(
         mb = await _get_json("https://musicbrainz.org/ws/2/release-group", params={"query": q, "fmt": "json", "limit": 5})
         if isinstance(mb, dict) and isinstance(mb.get("release-groups"), list) and mb["release-groups"]:
             lines = [f"- {rg.get('title', '')} ({rg.get('first-release-date') or 'n/a'}) by {', '.join(ac.get('name', '') for ac in rg.get('artist-credit', []) if isinstance(ac, dict) and ac.get('name')) or q}" for rg in mb["release-groups"][:5]]
-            summary = "
-".join(lines)
+            summary = "\n".join(lines)
             return {"source": "MusicBrainz", "summary": summary, "result": summary}
     if is_movie and TMDB_API_KEY:
         cleaned_q = re.sub(r" (movie|film|who is the actress in|who played|character) ", "", q, flags=re.I).strip() or q
@@ -1867,8 +1835,7 @@ async def lookup_media(
             return {"source": "OMDb", "summary": summary, "result": summary}
     fb = await search_chain(q, limit=4)
     if fb:
-        summary = "
-".join(f"- {r['title']}: {r['snippet']}" for r in fb)
+        summary = "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)
         return {"source": fb[0]["source"], "summary": summary, "result": summary}
     msg = f"Couldn't find media info for '{q}'."
     return {"summary": msg, "result": msg}
@@ -1950,8 +1917,7 @@ async def get_distance(
         return {"summary": msg, "result": msg}
     fb = await search_chain(f"distance and travel time from {origin} to {dest}", limit=3)
     if fb:
-        summary = "
-".join(f"- {r['title']}: {r['snippet']}" for r in fb)
+        summary = "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)
         return {"summary": summary, "result": summary}
     msg = f"Couldn't figure out the distance between {origin} and {dest}."
     return {"summary": msg, "result": msg}
@@ -1999,8 +1965,7 @@ async def lookup_medication(
         return {"source": "openFDA", "summary": summary, "result": summary}
     fb = await search_chain(f"{cleaned} medication uses side effects", limit=3)
     if fb:
-        summary = "
-".join(f"- {r['title']}: {r['snippet']}" for r in fb)
+        summary = "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)
         return {"source": fb[0]["source"], "summary": summary, "result": summary}
     msg = f"No label info turned up for '{cleaned}'."
     return {"summary": msg, "result": msg}

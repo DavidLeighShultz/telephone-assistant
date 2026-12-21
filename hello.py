@@ -1,5 +1,4 @@
 import asyncio
-import json
 import logging
 import os
 import time
@@ -32,7 +31,6 @@ TOOL_API_KEY = os.getenv("TOOL_API_KEY", "").strip()
 DTMF_DELAY_SEC = float(os.getenv("DTMF_DELAY_SEC", "20.0"))
 DTMF_DIGIT = (os.getenv("DTMF_DIGIT", "1").strip()[:1] or "1")
 POST_DTMF_PAUSE_SEC = float(os.getenv("POST_DTMF_PAUSE_SEC", "7.0"))
-TOTAL_GATE_SEC = max(0.0, DTMF_DELAY_SEC) + max(0.0, POST_DTMF_PAUSE_SEC)
 TOOL_TIMEOUT_SEC = float(os.getenv("TOOL_TIMEOUT_SEC", "4.5"))
 MAX_TOOL_RESULT_CHARS = int(os.getenv("MAX_TOOL_RESULT_CHARS", "1200"))
 LA_TZ = ZoneInfo("America/Los_Angeles")
@@ -87,8 +85,7 @@ Style rules:
 - For call usage totals, call get_usage.
 - To check or read Gmail messages, call read_emails.
 - To send an email, call send_email ONLY after explicit read-back confirmation.
-- To send a text message, call send_sms.
-- Keep confirmations brief (under 6 words) and only ask once; if audio is unclear, run the lookup and give the closest match without stalling.
+- For texts, call send_sms.
 - When calling lookup_business, include the city and state whenever mentioned so the lookup stays accurate.
 """
 
@@ -113,18 +110,13 @@ async def _post_tool(path: str, payload: dict) -> str:
     if TOOL_API_KEY:
         headers["x-api-key"] = TOOL_API_KEY
     try:
-        req_start = time.monotonic()
         client = _get_http_client()
         resp = await asyncio.wait_for(
             client.post(url, json=payload, headers=headers),
             timeout=TOOL_TIMEOUT_SEC,
         )
-        elapsed_ms = (time.monotonic() - req_start) * 1000.0
-        if elapsed_ms > 1500.0:
-            logger.warning("Slow tool call %s took %.1f ms", path, elapsed_ms)
         resp.raise_for_status()
-        raw_text = resp.text
-        data = await asyncio.to_thread(lambda: json.loads(raw_text) if raw_text else {})
+        data = await asyncio.to_thread(resp.json)
         return await asyncio.to_thread(_format_tool_payload, data, MAX_TOOL_RESULT_CHARS)
     except (asyncio.TimeoutError, httpx.TimeoutException) as exc:
         logger.warning("Tool call to %s timed out: %s", path, exc)
@@ -313,25 +305,6 @@ async def _send_dtmf_once(ctx: JobContext) -> bool:
     raise RuntimeError("No DTMF send method available on LiveKitAPI.sip or local_participant")
 
 
-def _set_output_audio_enabled(session: AgentSession, enabled: bool) -> None:
-    """Best-effort gate for session output audio/agent speech during the 27s silence window."""
-    output = getattr(session, "output", None)
-    if output is not None:
-        for attr in ("audio_enabled", "enabled"):
-            if hasattr(output, attr):
-                try:
-                    setattr(output, attr, enabled)
-                except Exception:
-                    pass
-    for attr in ("set_audio_output_enabled", "set_output_enabled"):
-        fn = getattr(session, attr, None)
-        if callable(fn):
-            try:
-                fn(enabled)
-            except Exception:
-                pass
-
-
 @server.rtc_session(agent_name="voice-assistant")
 async def entrypoint(ctx: JobContext) -> None:
     start_ts = time.monotonic()
@@ -341,7 +314,6 @@ async def entrypoint(ctx: JobContext) -> None:
     session = AgentSession(
         llm=google.realtime.RealtimeModel(voice="Kore"),
     )
-    _set_output_audio_enabled(session, False)
 
     logged = False
 
@@ -358,50 +330,15 @@ async def entrypoint(ctx: JobContext) -> None:
         _http_client = None
         _http_client_loop = None
 
-    async def _on_shutdown() -> None:
-        if not dtmf_task.done():
-            dtmf_task.cancel()
-            try:
-                await dtmf_task
-            except BaseException:
-                pass
-        await _log_usage()
+    ctx.add_shutdown_callback(_log_usage)
 
-    ctx.add_shutdown_callback(_on_shutdown)
-
-    # Answer immediately on first ring, keep output audio gated off until the
-    # full 20s wait -> DTMF 1 -> 7s pause gate finishes.
     await session.start(agent=CoraPhoneAgent(), room=ctx.room)
-    _set_output_audio_enabled(session, False)
-
-    gate_done = asyncio.Event()
-
-    @session.on("agent_speech_committed")
-    def _on_agent_speech_committed(*args, **kwargs) -> None:
-        if not gate_done.is_set():
-            logger.warning("Suppressed premature agent speech before 27s gate completed.")
-
-    try:
-        dtmf_sent = await dtmf_task
-    except asyncio.CancelledError:
-        dtmf_sent = False
-
-    # Always honor the post-DTMF pause so the total silence window is preserved
-    # even if DTMF returned False.
-    _ = dtmf_sent
-    await asyncio.sleep(max(0.0, POST_DTMF_PAUSE_SEC))
-    gate_done.set()
-    _set_output_audio_enabled(session, True)
-
-    try:
-        await asyncio.wait_for(
-            session.generate_reply(
-                instructions="Greet the caller casually in one short sentence. Never say 'How may I help you today?' or 'How may I assist you today?'."
-            ),
-            timeout=8.0,
-        )
-    except asyncio.TimeoutError:
-        logger.warning("Initial greeting timed out; continuing live session.")
+    dtmf_sent = await dtmf_task
+    if dtmf_sent:
+        await asyncio.sleep(max(0.0, POST_DTMF_PAUSE_SEC))
+    await session.generate_reply(
+        instructions="Greet the caller casually in one short sentence. Never say 'How may I help you today?' or 'How may I assist you today?'."
+    )
 
 
 if __name__ == "__main__":

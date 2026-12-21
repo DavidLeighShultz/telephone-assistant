@@ -18,6 +18,10 @@ from livekit.agents import (
     cli,
     function_tool,
 )
+try:
+    from livekit.agents import RoomOutputOptions
+except ImportError:  # pragma: no cover
+    RoomOutputOptions = None  # type: ignore[assignment]
 from livekit.plugins import google
 
 load_dotenv()
@@ -305,6 +309,26 @@ async def _send_dtmf_once(ctx: JobContext) -> bool:
     raise RuntimeError("No DTMF send method available on LiveKitAPI.sip or local_participant")
 
 
+def _set_room_audio_output(session: AgentSession, enabled: bool) -> None:
+    """Best-effort toggle for LiveKit room audio output during the 27s gate."""
+    room_io = getattr(session, "_room_io", None)
+    if room_io is not None:
+        audio_out = getattr(room_io, "audio_output", None)
+        if audio_out is not None and hasattr(audio_out, "set_enabled"):
+            try:
+                audio_out.set_enabled(enabled)
+            except Exception:
+                pass
+    output = getattr(session, "output", None)
+    if output is not None:
+        for attr in ("audio_enabled", "enabled"):
+            if hasattr(output, attr):
+                try:
+                    setattr(output, attr, enabled)
+                except Exception:
+                    pass
+
+
 @server.rtc_session(agent_name="voice-assistant")
 async def entrypoint(ctx: JobContext) -> None:
     start_ts = time.monotonic()
@@ -332,10 +356,20 @@ async def entrypoint(ctx: JobContext) -> None:
 
     ctx.add_shutdown_callback(_log_usage)
 
-    await session.start(agent=CoraPhoneAgent(), room=ctx.room)
+    start_kwargs = {"agent": CoraPhoneAgent(), "room": ctx.room}
+    if RoomOutputOptions is not None:
+        try:
+            start_kwargs["room_output_options"] = RoomOutputOptions(audio_enabled=False)
+        except TypeError:
+            pass
+    await session.start(**start_kwargs)
+    _set_room_audio_output(session, False)
+
     dtmf_sent = await dtmf_task
     if dtmf_sent:
         await asyncio.sleep(max(0.0, POST_DTMF_PAUSE_SEC))
+
+    _set_room_audio_output(session, True)
     await session.generate_reply(
         instructions="Greet the caller casually in one short sentence. Never say 'How may I help you today?' or 'How may I assist you today?'."
     )

@@ -32,6 +32,7 @@ TOOL_API_KEY = os.getenv("TOOL_API_KEY", "").strip()
 DTMF_DELAY_SEC = float(os.getenv("DTMF_DELAY_SEC", "20.0"))
 DTMF_DIGIT = (os.getenv("DTMF_DIGIT", "1").strip()[:1] or "1")
 POST_DTMF_PAUSE_SEC = float(os.getenv("POST_DTMF_PAUSE_SEC", "7.0"))
+TOTAL_GATE_SEC = max(0.0, DTMF_DELAY_SEC) + max(0.0, POST_DTMF_PAUSE_SEC)
 TOOL_TIMEOUT_SEC = float(os.getenv("TOOL_TIMEOUT_SEC", "4.5"))
 MAX_TOOL_RESULT_CHARS = int(os.getenv("MAX_TOOL_RESULT_CHARS", "1200"))
 LA_TZ = ZoneInfo("America/Los_Angeles")
@@ -312,6 +313,25 @@ async def _send_dtmf_once(ctx: JobContext) -> bool:
     raise RuntimeError("No DTMF send method available on LiveKitAPI.sip or local_participant")
 
 
+def _set_output_audio_enabled(session: AgentSession, enabled: bool) -> None:
+    """Best-effort gate for session output audio/agent speech during the 27s silence window."""
+    output = getattr(session, "output", None)
+    if output is not None:
+        for attr in ("audio_enabled", "enabled"):
+            if hasattr(output, attr):
+                try:
+                    setattr(output, attr, enabled)
+                except Exception:
+                    pass
+    for attr in ("set_audio_output_enabled", "set_output_enabled"):
+        fn = getattr(session, attr, None)
+        if callable(fn):
+            try:
+                fn(enabled)
+            except Exception:
+                pass
+
+
 @server.rtc_session(agent_name="voice-assistant")
 async def entrypoint(ctx: JobContext) -> None:
     start_ts = time.monotonic()
@@ -321,6 +341,7 @@ async def entrypoint(ctx: JobContext) -> None:
     session = AgentSession(
         llm=google.realtime.RealtimeModel(voice="Kore"),
     )
+    _set_output_audio_enabled(session, False)
 
     logged = False
 
@@ -348,15 +369,30 @@ async def entrypoint(ctx: JobContext) -> None:
 
     ctx.add_shutdown_callback(_on_shutdown)
 
-    # Restore original startup order so SIP/room session answers immediately,
-    # while keeping the 20s DTMF 1 + 7s pause gate before the initial greeting.
+    # Answer immediately on first ring, keep output audio gated off until the
+    # full 20s wait -> DTMF 1 -> 7s pause gate finishes.
     await session.start(agent=CoraPhoneAgent(), room=ctx.room)
+    _set_output_audio_enabled(session, False)
+
+    gate_done = asyncio.Event()
+
+    @session.on("agent_speech_committed")
+    def _on_agent_speech_committed(*args, **kwargs) -> None:
+        if not gate_done.is_set():
+            logger.warning("Suppressed premature agent speech before 27s gate completed.")
+
     try:
         dtmf_sent = await dtmf_task
     except asyncio.CancelledError:
         dtmf_sent = False
-    if dtmf_sent:
-        await asyncio.sleep(max(0.0, POST_DTMF_PAUSE_SEC))
+
+    # Always honor the post-DTMF pause so the total silence window is preserved
+    # even if DTMF returned False.
+    _ = dtmf_sent
+    await asyncio.sleep(max(0.0, POST_DTMF_PAUSE_SEC))
+    gate_done.set()
+    _set_output_audio_enabled(session, True)
+
     try:
         await asyncio.wait_for(
             session.generate_reply(

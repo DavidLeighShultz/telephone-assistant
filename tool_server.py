@@ -12,6 +12,9 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote_plus
 from zoneinfo import ZoneInfo
 
+import base64
+from email.message import EmailMessage
+
 import httpx
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel
@@ -96,6 +99,157 @@ async def lifespan(app: FastAPI):
         if _http_client is not None:
             await _http_client.aclose()
             _http_client = None
+
+
+
+# --- Gmail API (httpx + GMAIL_TOKEN_JSON auto-refresh) ---
+GMAIL_TOKEN_JSON_RAW = os.getenv("GMAIL_TOKEN_JSON", "").strip()
+_gmail_token_cache: Dict[str, Any] = {}
+_gmail_token_lock = asyncio.Lock()
+
+
+def _parse_gmail_token_json() -> Dict[str, Any]:
+    if not GMAIL_TOKEN_JSON_RAW:
+        return {}
+    try:
+        data = json.loads(GMAIL_TOKEN_JSON_RAW)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+async def _get_gmail_access_token(force_refresh: bool = False) -> Tuple[Optional[str], Optional[str]]:
+    async with _gmail_token_lock:
+        if not _gmail_token_cache:
+            parsed = _parse_gmail_token_json()
+            if not parsed:
+                return None, "GMAIL_TOKEN_JSON is missing or not valid JSON."
+            _gmail_token_cache.update(parsed)
+
+        token = (_gmail_token_cache.get("token") or "").strip()
+        refresh_token = (_gmail_token_cache.get("refresh_token") or "").strip()
+        client_id = (_gmail_token_cache.get("client_id") or "").strip()
+        client_secret = (_gmail_token_cache.get("client_secret") or "").strip()
+        token_uri = (_gmail_token_cache.get("token_uri") or "https://oauth2.googleapis.com/token").strip()
+
+        if token and not force_refresh:
+            return token, None
+
+        if not (refresh_token and client_id and client_secret):
+            return None, "GMAIL_TOKEN_JSON is missing refresh_token, client_id, or client_secret."
+
+        client, owns = _get_client()
+        try:
+            resp = await client.post(
+                token_uri,
+                data={
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                    "refresh_token": refresh_token,
+                    "grant_type": "refresh_token",
+                },
+                timeout=10.0,
+            )
+            if resp.status_code != 200:
+                return None, f"Gmail token refresh failed ({resp.status_code}): {resp.text[:200]}"
+            payload = resp.json()
+            new_token = (payload.get("access_token") or "").strip()
+            if not new_token:
+                return None, "Gmail token refresh returned no access_token."
+            _gmail_token_cache["token"] = new_token
+            return new_token, None
+        except Exception as exc:
+            return None, f"Gmail token refresh error: {exc}"
+        finally:
+            if owns:
+                await client.aclose()
+
+
+async def _gmail_request(
+    method: str,
+    path: str,
+    params: Optional[Dict[str, Any]] = None,
+    json_body: Optional[Dict[str, Any]] = None,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    token, err = await _get_gmail_access_token(force_refresh=False)
+    if err or not token:
+        return None, err or "Unable to obtain Gmail access token."
+
+    url = f"https://gmail.googleapis.com/gmail/v1/users/me{path}"
+    for attempt in range(2):
+        headers = {"Authorization": f"Bearer {token}"}
+        client, owns = _get_client()
+        try:
+            resp = await client.request(
+                method, url, params=params, json=json_body, headers=headers, timeout=10.0
+            )
+            if resp.status_code == 401 and attempt == 0:
+                token, err = await _get_gmail_access_token(force_refresh=True)
+                if err or not token:
+                    return None, err or "Gmail token refresh failed after 401."
+                continue
+            if resp.status_code >= 400:
+                return None, f"Gmail API error ({resp.status_code}): {resp.text[:240]}"
+            if not resp.text.strip():
+                return {}, None
+            return resp.json(), None
+        except Exception as exc:
+            return None, f"Gmail request error: {exc}"
+        finally:
+            if owns:
+                await client.aclose()
+    return None, "Gmail request failed after retry."
+
+
+def _extract_header(headers: List[Dict[str, str]], name: str) -> str:
+    target = name.lower()
+    for h in headers or []:
+        if (h.get("name") or "").lower() == target:
+            return h.get("value") or ""
+    return ""
+
+
+def _decode_b64url(data: str) -> str:
+    if not data:
+        return ""
+    padded = data + "=" * (-len(data) % 4)
+    try:
+        return base64.urlsafe_b64decode(padded.encode("utf-8")).decode("utf-8", errors="replace")
+    except Exception:
+        return ""
+
+
+def _extract_message_body(payload: Dict[str, Any]) -> str:
+    if not payload:
+        return ""
+    mime = (payload.get("mimeType") or "").lower()
+    body_data = ((payload.get("body") or {}).get("data") or "")
+    if body_data and mime in ("text/plain", "text/html", ""):
+        text = _decode_b64url(body_data)
+        return _clean_html(text) if "html" in mime else text.strip()
+
+    parts = payload.get("parts") or []
+    plain_parts: List[str] = []
+    html_parts: List[str] = []
+    for part in parts:
+        pmime = (part.get("mimeType") or "").lower()
+        pdata = ((part.get("body") or {}).get("data") or "")
+        if pdata:
+            decoded = _decode_b64url(pdata)
+            if "text/plain" in pmime:
+                plain_parts.append(decoded.strip())
+            elif "text/html" in pmime:
+                html_parts.append(_clean_html(decoded))
+        nested = _extract_message_body(part)
+        if nested:
+            plain_parts.append(nested)
+    if plain_parts:
+        return "
+".join(plain_parts).strip()
+    if html_parts:
+        return "
+".join(html_parts).strip()
+    return ""
 
 
 app = FastAPI(title="Multi-Tool Voice Server", lifespan=lifespan)
@@ -591,7 +745,49 @@ async def read_emails(
     req: EmailReadRequest, x_api_key: Optional[str] = Header(default=None)
 ) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
-    return {"result": "Email isn't hooked up yet."}
+    max_results = max(1, min(int(req.max_results or 5), 20))
+    q = (req.query or "").strip()
+    params: Dict[str, Any] = {"maxResults": max_results}
+    if q:
+        params["q"] = q
+    data, err = await _gmail_request("GET", "/messages", params=params)
+    if err:
+        return {"error": err, "result": f"Couldn't read emails: {err}"}
+
+    msg_refs = data.get("messages") or [] if isinstance(data, dict) else []
+    if not msg_refs:
+        return {"messages": [], "result": "No matching emails found."}
+
+    messages_out: List[Dict[str, str]] = []
+    lines: List[str] = []
+    for ref in msg_refs[:max_results]:
+        msg_id = ref.get("id")
+        if not msg_id:
+            continue
+        detail, derr = await _gmail_request(
+            "GET", f"/messages/{msg_id}", params={"format": "full"}
+        )
+        if derr or not isinstance(detail, dict):
+            continue
+        headers = (detail.get("payload") or {}).get("headers") or []
+        subject = _extract_header(headers, "Subject") or "(no subject)"
+        sender = _extract_header(headers, "From") or "(unknown sender)"
+        date_str = _extract_header(headers, "Date") or ""
+        snippet = (detail.get("snippet") or "").strip()
+        body_text = _extract_message_body(detail.get("payload") or {})[:800]
+        messages_out.append({
+            "id": msg_id,
+            "from": sender,
+            "subject": subject,
+            "date": date_str,
+            "snippet": snippet,
+            "body": body_text,
+        })
+        lines.append(f"- [{msg_id}] From: {sender} | Subject: {subject} | {snippet or body_text[:180]}")
+
+    summary = "
+".join(lines) if lines else "No matching emails found."
+    return {"messages": messages_out, "result": summary}
 
 
 @app.post("/tools/send_email")
@@ -599,7 +795,24 @@ async def send_email(
     req: EmailSendRequest, x_api_key: Optional[str] = Header(default=None)
 ) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
-    return {"result": "Email isn't hooked up yet."}
+    to_addr = (req.to or "").strip()
+    subject = (req.subject or "").strip()
+    body = req.body or ""
+    if not to_addr:
+        return {"error": "Missing recipient", "result": "Need a recipient email address to send an email."}
+
+    msg = EmailMessage()
+    msg["To"] = to_addr
+    msg["Subject"] = subject or "(no subject)"
+    msg.set_content(body)
+    raw_b64 = base64.urlsafe_b64encode(msg.as_bytes()).decode("utf-8")
+
+    data, err = await _gmail_request("POST", "/messages/send", json_body={"raw": raw_b64})
+    if err:
+        return {"error": err, "result": f"Couldn't send email: {err}"}
+
+    msg_id = (data or {}).get("id", "")
+    return {"id": msg_id, "result": f"Email sent to {to_addr} (subject: {subject or '(no subject)'})."}
 
 
 @app.post("/tools/trash_email")
@@ -607,7 +820,15 @@ async def trash_email(
     req: EmailTrashRequest, x_api_key: Optional[str] = Header(default=None)
 ) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
-    return {"result": "Email isn't hooked up yet."}
+    msg_id = (req.message_id or "").strip()
+    if not msg_id:
+        return {"error": "Missing message_id", "result": "Need a message_id to move an email to trash."}
+
+    data, err = await _gmail_request("POST", f"/messages/{msg_id}/trash")
+    if err:
+        return {"error": err, "result": f"Couldn't trash email: {err}"}
+
+    return {"id": (data or {}).get("id", msg_id), "result": f"Moved email {msg_id} to trash."}
 
 
 @app.post("/tools/send_sms")

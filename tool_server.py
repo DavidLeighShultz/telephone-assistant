@@ -1765,6 +1765,13 @@ STREET_ADDR_REGEX = re.compile(
     r"(?:,\s*[A-Z]{2}(?:\s+\d{5}(?:-\d{4})?)?)?",
     re.I,
 )
+FULL_US_ADDR_REGEX = re.compile(
+    r"\b\d{1,6}\s+(?:[NSEW]\.?\s+)?[A-Za-z0-9][A-Za-z0-9\.\'\s\-]{1,42}?"
+    r"\s+(?:St|Street|Ave|Avenue|Rd|Road|Blvd|Boulevard|Dr|Drive|Ln|Lane|Ct|Court|Way|Hwy|Highway|Pkwy|Parkway|Pl|Place|Cir|Circle|Ter|Terrace|Sq|Square|Loop|Pike|Route|Rte|Ste|Suite)\.?"
+    r"(?:\s*(?:#|Ste\.?|Suite|Unit|Apt\.?)\s*[A-Za-z0-9\-]+)?"
+    r",\s*[A-Za-z\.\s]{2,30},\s*[A-Z]{2}(?:\s+\d{5}(?:-\d{4})?)?",
+    re.I,
+)
 
 
 def _business_query_variants(query: str) -> List[str]:
@@ -1782,6 +1789,10 @@ def _business_query_variants(query: str) -> List[str]:
     return deduped
 
 
+def _has_street_number(addr: str) -> bool:
+    return bool(re.match(r"^\s*\d{1,6}\s+\S+", (addr or "").strip()))
+
+
 def _format_photon_address(props: Dict[str, Any]) -> str:
     street_parts = [str(props.get("housenumber") or "").strip(), str(props.get("street") or "").strip()]
     street = " ".join(p for p in street_parts if p).strip()
@@ -1795,8 +1806,7 @@ def _format_photon_address(props: Dict[str, Any]) -> str:
     if parts:
         return ", ".join(parts)
     name = str(props.get("name") or "").strip()
-    fallback = ", ".join(p for p in [name, city, state, postcode] if p)
-    return fallback
+    return ", ".join(p for p in [name, city, state, postcode] if p)
 
 
 async def _lookup_nominatim(query: str) -> Dict[str, str]:
@@ -1864,12 +1874,13 @@ async def _lookup_open_meteo_place(query: str) -> Dict[str, str]:
 
 
 def _extract_address_from_snippets(results: List[Dict[str, str]]) -> str:
-    for r in results:
-        blob = f"{r.get('title', '')} {r.get('snippet', '')}"
-        for m in STREET_ADDR_REGEX.finditer(blob):
-            candidate = re.sub(r"\s+", " ", m.group(0)).strip(" ,.-")
-            if len(candidate) >= 12 and any(ch.isalpha() for ch in candidate):
-                return candidate
+    for regex in (FULL_US_ADDR_REGEX, STREET_ADDR_REGEX):
+        for r in results:
+            blob = f"{r.get('title', '')} {r.get('snippet', '')}"
+            for m in regex.finditer(blob):
+                candidate = re.sub(r"\s+", " ", m.group(0)).strip(" ,.-")
+                if len(candidate) >= 12 and any(ch.isalpha() for ch in candidate):
+                    return candidate
     return ""
 
 
@@ -1887,15 +1898,16 @@ async def lookup_business(
     primary_q = variants[0]
     alt_q = variants[1] if len(variants) > 1 else ""
 
+    # Single Nominatim call per request to stay within rate limits; Photon gets variants
     tasks: List[Any] = [
         _lookup_nominatim(primary_q),
         _lookup_photon(primary_q),
         _lookup_census(primary_q),
         _lookup_open_meteo_place(primary_q),
-        search_chain(f"{primary_q} address phone number email contact", limit=5),
+        search_chain(f"{primary_q} street address phone number", limit=5),
     ]
     if alt_q:
-        tasks.extend([_lookup_nominatim(alt_q), _lookup_photon(alt_q)])
+        tasks.append(_lookup_photon(alt_q))
 
     gathered = await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -1904,17 +1916,19 @@ async def lookup_business(
     census_res = gathered[2] if isinstance(gathered[2], dict) else {}
     om_res = gathered[3] if isinstance(gathered[3], dict) else {}
     search_results = gathered[4] if isinstance(gathered[4], list) else []
-    alt_nom = gathered[5] if alt_q and len(gathered) > 5 and isinstance(gathered[5], dict) else {}
-    alt_photon = gathered[6] if alt_q and len(gathered) > 6 and isinstance(gathered[6], dict) else {}
+    alt_photon = gathered[5] if alt_q and len(gathered) > 5 and isinstance(gathered[5], dict) else {}
 
     sources_used: List[str] = []
     address = phone = email = website = ""
 
-    for hit in (nom_res, alt_nom, photon_res, alt_photon, census_res, om_res):
+    # Prefer structured hits that include a street number first
+    ordered_hits = [nom_res, photon_res, alt_photon, census_res, om_res]
+    for hit in ordered_hits:
         if not hit:
             continue
-        if not address and hit.get("address"):
-            address = hit["address"]
+        cand_addr = hit.get("address") or ""
+        if cand_addr and (_has_street_number(cand_addr) or not address):
+            address = cand_addr
             if hit.get("source") and hit["source"] not in sources_used:
                 sources_used.append(hit["source"])
         if not phone and hit.get("phone"):
@@ -1937,17 +1951,20 @@ async def lookup_business(
         if not website and r.get("url"):
             website = str(r.get("url") or "").strip()
 
-    if not address and search_results:
-        snippet_addr = _extract_address_from_snippets(search_results)
-        if snippet_addr:
-            address = snippet_addr
-            src = str((search_results[0] or {}).get("source") or "web_search")
-            if src not in sources_used:
-                sources_used.append(src)
+    snippet_addr = _extract_address_from_snippets(search_results) if search_results else ""
+    if snippet_addr and (not address or not _has_street_number(address)):
+        address = snippet_addr
+        src = str((search_results[0] or {}).get("source") or "web_search")
+        if src not in sources_used:
+            sources_used.append(src)
+
+    print(f"[lookup_business] query={target!r} addr={address!r} phone={phone!r} sources={sources_used}", flush=True)
 
     parts = [f"Name: {target}"]
     if address:
         parts.append(f"Address: {address}")
+    else:
+        parts.append("Address: not found in current lookup sources")
     if phone:
         parts.append(f"Phone: {phone}")
     if found_emails:

@@ -15,7 +15,6 @@ from livekit.agents import (
     AgentServer,
     AgentSession,
     JobContext,
-    RoomInputOptions,
     RunContext,
     cli,
     function_tool,
@@ -317,46 +316,7 @@ async def _send_dtmf_once(ctx: JobContext) -> bool:
 async def entrypoint(ctx: JobContext) -> None:
     start_ts = time.monotonic()
     await ctx.connect()
-
-    # Strict silence gate: wait for SIP participant, hold 20s of complete silence,
-    # send DTMF 1 once, then hold 7s of complete silence BEFORE starting audio/LLM.
-    sip_identity = await _wait_for_sip_participant(ctx.room, timeout_sec=15.0)
-    dtmf_sent = False
-    if sip_identity:
-        await asyncio.sleep(max(0.0, DTMF_DELAY_SEC))
-        try:
-            lk_url = os.getenv("LIVEKIT_URL", "").strip()
-            lk_key = os.getenv("LIVEKIT_API_KEY", "").strip()
-            lk_secret = os.getenv("LIVEKIT_API_SECRET", "").strip()
-            if lk_url and lk_key and lk_secret and ctx.room.name:
-                async with api.LiveKitAPI(lk_url, lk_key, lk_secret) as lkapi:
-                    sip_service = lkapi.sip
-                    if hasattr(sip_service, "send_dtmf"):
-                        await sip_service.send_dtmf(
-                            api.SendDTMFRequest(
-                                room_name=ctx.room.name,
-                                participant_identity=sip_identity,
-                                digits=DTMF_DIGIT,
-                            )
-                        )
-                        logger.info("Sent DTMF digit '%s' once via sip.send_dtmf.", DTMF_DIGIT)
-                        dtmf_sent = True
-                    elif hasattr(ctx.room, "local_participant") and hasattr(
-                        ctx.room.local_participant, "publish_dtmf"
-                    ):
-                        await ctx.room.local_participant.publish_dtmf(code=1, digit=DTMF_DIGIT)
-                        logger.info(
-                            "Sent DTMF digit '%s' once via local_participant.publish_dtmf.",
-                            DTMF_DIGIT,
-                        )
-                        dtmf_sent = True
-        except Exception as exc:
-            logger.warning("DTMF send failed: %s", exc)
-    else:
-        logger.info("No SIP participant joined within 15s; skipping DTMF.")
-
-    if dtmf_sent:
-        await asyncio.sleep(max(0.0, POST_DTMF_PAUSE_SEC))
+    dtmf_task = asyncio.create_task(_send_dtmf_once(ctx))
 
     session = AgentSession(
         llm=google.realtime.RealtimeModel(voice="Kore"),
@@ -378,16 +338,25 @@ async def entrypoint(ctx: JobContext) -> None:
         _http_client_loop = None
 
     async def _on_shutdown() -> None:
+        if not dtmf_task.done():
+            dtmf_task.cancel()
+            try:
+                await dtmf_task
+            except BaseException:
+                pass
         await _log_usage()
 
     ctx.add_shutdown_callback(_on_shutdown)
 
-    await session.start(
-        agent=CoraPhoneAgent(),
-        room=ctx.room,
-        room_input_options=RoomInputOptions(close_on_disconnect=False),
-    )
-
+    # Restore original startup order so SIP/room session answers immediately,
+    # while keeping the 20s DTMF 1 + 7s pause gate before the initial greeting.
+    await session.start(agent=CoraPhoneAgent(), room=ctx.room)
+    try:
+        dtmf_sent = await dtmf_task
+    except asyncio.CancelledError:
+        dtmf_sent = False
+    if dtmf_sent:
+        await asyncio.sleep(max(0.0, POST_DTMF_PAUSE_SEC))
     try:
         await asyncio.wait_for(
             session.generate_reply(
@@ -395,8 +364,8 @@ async def entrypoint(ctx: JobContext) -> None:
             ),
             timeout=8.0,
         )
-    except Exception as exc:
-        logger.warning("Initial greeting skipped/timed out: %s", exc)
+    except asyncio.TimeoutError:
+        logger.warning("Initial greeting timed out; continuing live session.")
 
 
 if __name__ == "__main__":

@@ -79,7 +79,7 @@ Style rules:
 - For general lookups, call web_lookup.
 - For call usage totals, call get_usage.
 - For email or texts, say they aren't hooked up yet.
-- For ambiguous or uncommon town, street, or business names (such as Elizabethville, Salina, Millersburg, or Citywide), briefly repeat and confirm the spelling or state in one short phrase before reading final details.
+- Keep confirmations brief (under 6 words) and only ask once; if audio is unclear, run the lookup and give the closest match without stalling.
 - When calling lookup_business, include the city and state whenever mentioned so the lookup stays accurate.
 """
 
@@ -104,11 +104,15 @@ async def _post_tool(path: str, payload: dict) -> str:
     if TOOL_API_KEY:
         headers["x-api-key"] = TOOL_API_KEY
     try:
+        req_start = time.monotonic()
         client = _get_http_client()
         resp = await asyncio.wait_for(
             client.post(url, json=payload, headers=headers),
             timeout=TOOL_TIMEOUT_SEC,
         )
+        elapsed_ms = (time.monotonic() - req_start) * 1000.0
+        if elapsed_ms > 1500.0:
+            logger.warning("Slow tool call %s took %.1f ms", path, elapsed_ms)
         resp.raise_for_status()
         raw_text = resp.text
         data = await asyncio.to_thread(lambda: __import__("json").loads(raw_text) if raw_text else {})
@@ -338,9 +342,15 @@ async def entrypoint(ctx: JobContext) -> None:
         dtmf_sent = False
     if dtmf_sent:
         await asyncio.sleep(max(0.0, POST_DTMF_PAUSE_SEC))
-    await session.generate_reply(
-        instructions="Greet the caller casually in one short sentence. Never say 'How may I help you today?' or 'How may I assist you today?'."
-    )
+    try:
+        await asyncio.wait_for(
+            session.generate_reply(
+                instructions="Greet the caller casually in one short sentence. Never say 'How may I help you today?' or 'How may I assist you today?'."
+            ),
+            timeout=8.0,
+        )
+    except asyncio.TimeoutError:
+        logger.warning("Initial greeting timed out; continuing live session.")
 
 
 if __name__ == "__main__":

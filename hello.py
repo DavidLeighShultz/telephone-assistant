@@ -15,6 +15,7 @@ from livekit.agents import (
     AgentServer,
     AgentSession,
     JobContext,
+    RoomInputOptions,
     RunContext,
     cli,
     function_tool,
@@ -65,6 +66,11 @@ Identity & loop rules:
 - Your name is Cora. If asked who you are or what your name is, say your name is Cora.
 - Make at most one tool call per question. If a tool returns no data, times out, or says it couldn't find the answer, immediately tell the caller in one short sentence and stop—never keep retrying silently.
 
+Email safety rules (STRICT):
+- Never send or reply to an email automatically.
+- Before calling send_email, you MUST read back the recipient email address ("to"), the subject, and the exact body to the caller and wait for their explicit "yes" confirmation.
+- If the caller asks to reply to an email, NEVER draft or send the reply until the caller explicitly dictates what they want to say, and then still read back the recipient address, subject, and body for explicit "yes" confirmation before calling send_email.
+
 Style rules:
 - Talk casual and direct, like a real person on the phone.
 - Never say "How may I help you today?" or "How may I assist you today?".
@@ -80,7 +86,7 @@ Style rules:
 - For general lookups, call web_lookup.
 - For call usage totals, call get_usage.
 - To check or read Gmail messages, call read_emails.
-- To send an email, call send_email.
+- To send an email, call send_email ONLY after explicit read-back confirmation.
 - To send a text message, call send_sms.
 - Keep confirmations brief (under 6 words) and only ask once; if audio is unclear, run the lookup and give the closest match without stalling.
 - When calling lookup_business, include the city and state whenever mentioned so the lookup stays accurate.
@@ -237,7 +243,7 @@ class CoraPhoneAgent(Agent):
 
     @function_tool
     async def send_email(self, context: RunContext, to: str, subject: str, body: str) -> str:
-        """Send an email via Gmail."""
+        """Send an email via Gmail. Only call after reading back to, subject, and body and receiving explicit caller confirmation."""
         return await _post_tool("/tools/send_email", {"to": to, "subject": subject, "body": body})
 
     @function_tool
@@ -311,7 +317,46 @@ async def _send_dtmf_once(ctx: JobContext) -> bool:
 async def entrypoint(ctx: JobContext) -> None:
     start_ts = time.monotonic()
     await ctx.connect()
-    dtmf_task = asyncio.create_task(_send_dtmf_once(ctx))
+
+    # Strict silence gate: wait for SIP participant, hold 20s of complete silence,
+    # send DTMF 1 once, then hold 7s of complete silence BEFORE starting audio/LLM.
+    sip_identity = await _wait_for_sip_participant(ctx.room, timeout_sec=15.0)
+    dtmf_sent = False
+    if sip_identity:
+        await asyncio.sleep(max(0.0, DTMF_DELAY_SEC))
+        try:
+            lk_url = os.getenv("LIVEKIT_URL", "").strip()
+            lk_key = os.getenv("LIVEKIT_API_KEY", "").strip()
+            lk_secret = os.getenv("LIVEKIT_API_SECRET", "").strip()
+            if lk_url and lk_key and lk_secret and ctx.room.name:
+                async with api.LiveKitAPI(lk_url, lk_key, lk_secret) as lkapi:
+                    sip_service = lkapi.sip
+                    if hasattr(sip_service, "send_dtmf"):
+                        await sip_service.send_dtmf(
+                            api.SendDTMFRequest(
+                                room_name=ctx.room.name,
+                                participant_identity=sip_identity,
+                                digits=DTMF_DIGIT,
+                            )
+                        )
+                        logger.info("Sent DTMF digit '%s' once via sip.send_dtmf.", DTMF_DIGIT)
+                        dtmf_sent = True
+                    elif hasattr(ctx.room, "local_participant") and hasattr(
+                        ctx.room.local_participant, "publish_dtmf"
+                    ):
+                        await ctx.room.local_participant.publish_dtmf(code=1, digit=DTMF_DIGIT)
+                        logger.info(
+                            "Sent DTMF digit '%s' once via local_participant.publish_dtmf.",
+                            DTMF_DIGIT,
+                        )
+                        dtmf_sent = True
+        except Exception as exc:
+            logger.warning("DTMF send failed: %s", exc)
+    else:
+        logger.info("No SIP participant joined within 15s; skipping DTMF.")
+
+    if dtmf_sent:
+        await asyncio.sleep(max(0.0, POST_DTMF_PAUSE_SEC))
 
     session = AgentSession(
         llm=google.realtime.RealtimeModel(voice="Kore"),
@@ -333,23 +378,16 @@ async def entrypoint(ctx: JobContext) -> None:
         _http_client_loop = None
 
     async def _on_shutdown() -> None:
-        if not dtmf_task.done():
-            dtmf_task.cancel()
-            try:
-                await dtmf_task
-            except BaseException:
-                pass
         await _log_usage()
 
     ctx.add_shutdown_callback(_on_shutdown)
 
-    await session.start(agent=CoraPhoneAgent(), room=ctx.room)
-    try:
-        dtmf_sent = await dtmf_task
-    except asyncio.CancelledError:
-        dtmf_sent = False
-    if dtmf_sent:
-        await asyncio.sleep(max(0.0, POST_DTMF_PAUSE_SEC))
+    await session.start(
+        agent=CoraPhoneAgent(),
+        room=ctx.room,
+        room_input_options=RoomInputOptions(close_on_disconnect=False),
+    )
+
     try:
         await asyncio.wait_for(
             session.generate_reply(
@@ -357,8 +395,8 @@ async def entrypoint(ctx: JobContext) -> None:
             ),
             timeout=8.0,
         )
-    except asyncio.TimeoutError:
-        logger.warning("Initial greeting timed out; continuing live session.")
+    except Exception as exc:
+        logger.warning("Initial greeting skipped/timed out: %s", exc)
 
 
 if __name__ == "__main__":

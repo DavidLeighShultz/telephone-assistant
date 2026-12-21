@@ -79,6 +79,8 @@ Style rules:
 - For general lookups, call web_lookup.
 - For call usage totals, call get_usage.
 - For email or texts, say they aren't hooked up yet.
+- For ambiguous or uncommon town, street, or business names (such as Elizabethville, Salina, Millersburg, or Citywide), briefly repeat and confirm the spelling or state in one short phrase before reading final details.
+- When calling lookup_business, include the city and state whenever mentioned so the lookup stays accurate.
 """
 
 
@@ -108,7 +110,8 @@ async def _post_tool(path: str, payload: dict) -> str:
             timeout=TOOL_TIMEOUT_SEC,
         )
         resp.raise_for_status()
-        data = await asyncio.to_thread(resp.json)
+        raw_text = resp.text
+        data = await asyncio.to_thread(lambda: __import__("json").loads(raw_text) if raw_text else {})
         return await asyncio.to_thread(_format_tool_payload, data, MAX_TOOL_RESULT_CHARS)
     except (asyncio.TimeoutError, httpx.TimeoutException) as exc:
         logger.warning("Tool call to %s timed out: %s", path, exc)
@@ -317,10 +320,22 @@ async def entrypoint(ctx: JobContext) -> None:
         _http_client = None
         _http_client_loop = None
 
-    ctx.add_shutdown_callback(_log_usage)
+    async def _on_shutdown() -> None:
+        if not dtmf_task.done():
+            dtmf_task.cancel()
+            try:
+                await dtmf_task
+            except BaseException:
+                pass
+        await _log_usage()
+
+    ctx.add_shutdown_callback(_on_shutdown)
 
     await session.start(agent=CoraPhoneAgent(), room=ctx.room)
-    dtmf_sent = await dtmf_task
+    try:
+        dtmf_sent = await dtmf_task
+    except asyncio.CancelledError:
+        dtmf_sent = False
     if dtmf_sent:
         await asyncio.sleep(max(0.0, POST_DTMF_PAUSE_SEC))
     await session.generate_reply(

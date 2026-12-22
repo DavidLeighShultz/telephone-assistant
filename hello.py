@@ -85,7 +85,9 @@ Style rules:
 - For general lookups, call web_lookup.
 - For call usage totals, call get_usage.
 - To check or read Gmail messages, call read_emails.
+- To check or read the Gmail Spam folder, call read_spam_emails.
 - To send an email, call send_email ONLY after explicit read-back confirmation.
+- To move emails to Trash, call trash_emails with the message_ids or query (only after the caller explicitly asks to trash/delete them).
 - For texts, call send_sms.
 - When calling lookup_business, include the city and state whenever mentioned so the lookup stays accurate.
 """
@@ -240,9 +242,33 @@ class CoraPhoneAgent(Agent):
         return await _post_tool("/tools/read_emails", {"max_results": max_results, "query": query})
 
     @function_tool
+    async def read_spam_emails(self, context: RunContext, max_results: int = 5, query: str = "") -> str:
+        """Read recent Gmail messages in the Spam folder or search Spam."""
+        return await _post_tool(
+            "/tools/read_spam_emails",
+            {"max_results": max_results, "query": query, "label": "SPAM"},
+        )
+
+    @function_tool
     async def send_email(self, context: RunContext, to: str, subject: str, body: str) -> str:
         """Send an email via Gmail. Only call after reading back to, subject, and body and receiving explicit caller confirmation."""
         return await _post_tool("/tools/send_email", {"to": to, "subject": subject, "body": body})
+
+    @function_tool
+    async def trash_emails(
+        self,
+        context: RunContext,
+        message_ids: list[str] | None = None,
+        query: str = "",
+        max_results: int = 10,
+    ) -> str:
+        """Move Gmail messages to Trash by message IDs or search query."""
+        payload = {
+            "message_ids": message_ids or [],
+            "query": query,
+            "max_results": max_results,
+        }
+        return await _post_tool("/tools/trash_emails", payload)
 
     @function_tool
     async def send_sms(self, context: RunContext, phone: str, message: str) -> str:

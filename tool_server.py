@@ -19,7 +19,86 @@ import httpx
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel
 
-from usage_tracker import add_minutes as tracker_add_minutes, get_usage as tracker_get_usage
+import sqlite3 as _sqlite3
+from usage_tracker import add_minutes as _raw_tracker_add_minutes, get_usage as _raw_tracker_get_usage
+
+_FALLBACK_USAGE_DB = os.getenv("FALLBACK_USAGE_DB_PATH", "/tmp/usage_tracker_fallback.db")
+
+
+def _ensure_fallback_month_key() -> None:
+    parent = os.path.dirname(_FALLBACK_USAGE_DB)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    conn = _sqlite3.connect(_FALLBACK_USAGE_DB, timeout=10)
+    try:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS monthly_usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                month_key TEXT NOT NULL,
+                minutes_used REAL NOT NULL DEFAULT 0,
+                call_count INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def tracker_add_minutes(minutes: float) -> Dict[str, Any]:
+    try:
+        return _raw_tracker_add_minutes(minutes)
+    except Exception as exc:
+        print(f"[usage_tracker] fallback after error: {exc}", flush=True)
+        _ensure_fallback_month_key()
+        month_key = datetime.now(timezone.utc).strftime("%Y-%m")
+        now_iso = datetime.now(timezone.utc).isoformat()
+        conn = _sqlite3.connect(_FALLBACK_USAGE_DB, timeout=10)
+        try:
+            row = conn.execute(
+                "SELECT id, minutes_used, call_count FROM monthly_usage WHERE month_key = ? LIMIT 1",
+                (month_key,),
+            ).fetchone()
+            if row is None:
+                used = float(minutes)
+                calls = 1
+                conn.execute(
+                    "INSERT INTO monthly_usage (month_key, minutes_used, call_count, updated_at) VALUES (?, ?, 1, ?)",
+                    (month_key, used, now_iso),
+                )
+            else:
+                used = float(row[1]) + float(minutes)
+                calls = int(row[2]) + 1
+                conn.execute(
+                    "UPDATE monthly_usage SET minutes_used = ?, call_count = ?, updated_at = ? WHERE id = ?",
+                    (used, calls, now_iso, row[0]),
+                )
+            conn.commit()
+            return {"month": month_key, "used_minutes": used, "call_count": calls, "limit_minutes": 1000.0}
+        finally:
+            conn.close()
+
+
+def tracker_get_usage() -> Dict[str, Any]:
+    try:
+        return _raw_tracker_get_usage()
+    except Exception as exc:
+        print(f"[usage_tracker] get_usage fallback after error: {exc}", flush=True)
+        _ensure_fallback_month_key()
+        month_key = datetime.now(timezone.utc).strftime("%Y-%m")
+        conn = _sqlite3.connect(_FALLBACK_USAGE_DB, timeout=10)
+        try:
+            row = conn.execute(
+                "SELECT minutes_used, call_count FROM monthly_usage WHERE month_key = ? LIMIT 1",
+                (month_key,),
+            ).fetchone()
+            used = float(row[0]) if row else 0.0
+            calls = int(row[1]) if row else 0
+            return {"month": month_key, "used_minutes": used, "call_count": calls, "limit_minutes": 1000.0}
+        finally:
+            conn.close()
 
 DEFAULT_TZ_NAME = os.getenv("DEFAULT_TIMEZONE", "America/Los_Angeles")
 DEFAULT_TZ = ZoneInfo(DEFAULT_TZ_NAME)

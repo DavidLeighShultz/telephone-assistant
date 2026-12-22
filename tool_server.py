@@ -2498,6 +2498,7 @@ async def health() -> Dict[str, Any]:
             "/tools/get_news", "/tools/get_sports_scores", "/tools/get_price", "/tools/get_fx",
             "/tools/get_holidays", "/tools/get_earthquakes", "/tools/lookup_business",
             "/tools/lookup_media", "/tools/get_distance", "/tools/lookup_medication",
+            "/tools/read_spam_emails", "/tools/trash_emails",
         ],
     }
 

@@ -227,7 +227,7 @@ class CoraPhoneAgent(Agent):
         return str(data.get("result") or data.get("summary") or "")
 
 
-server = AgentServer()
+server = AgentServer(agent_name="voice-assistant")
 
 
 async def _dispatch_dtmf_once(ctx: JobContext) -> None:
@@ -271,8 +271,6 @@ async def entrypoint(ctx: JobContext) -> None:
     start_ts = time.monotonic()
     await ctx.connect()
 
-    # Restore early AgentSession + session.start() ordering (matching prior working backups)
-    # while keeping the non-negotiable 27s startup gate (20.0s DTMF delay + 7.0s pause).
     session = AgentSession(
         llm=google.realtime.RealtimeModel(
             voice="Kore",
@@ -283,7 +281,6 @@ async def entrypoint(ctx: JobContext) -> None:
         room=ctx.room,
     )
 
-    # Brief SIP participant check before DTMF delay
     if not ctx.room.remote_participants:
         try:
             await asyncio.wait_for(ctx.wait_for_participant(), timeout=1.5)

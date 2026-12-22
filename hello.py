@@ -112,30 +112,35 @@ async def _post_tool(path: str, payload: dict) -> str:
     headers = {"Content-Type": "application/json"}
     if TOOL_API_KEY:
         headers["x-api-key"] = TOOL_API_KEY
+    effective_timeout = min(TOOL_TIMEOUT_SEC, 4.0) if path != "/tools/log_call" else min(TOOL_TIMEOUT_SEC, 3.0)
     try:
         req_start = time.monotonic()
         client = _get_http_client()
         resp = await asyncio.wait_for(
             client.post(url, json=payload, headers=headers),
-            timeout=TOOL_TIMEOUT_SEC,
+            timeout=effective_timeout,
         )
         elapsed_ms = (time.monotonic() - req_start) * 1000.0
         if elapsed_ms > 1500.0:
             logger.warning("Slow tool call %s took %.1f ms", path, elapsed_ms)
         resp.raise_for_status()
-        raw_text = resp.text
-        data = await asyncio.to_thread(lambda: __import__("json").loads(raw_text) if raw_text else {})
-        return await asyncio.to_thread(_format_tool_payload, data, MAX_TOOL_RESULT_CHARS)
+        raw_text = resp.text or ""
+        if not raw_text:
+            return "No info returned."
+        import json as _json
+        data = _json.loads(raw_text)
+        formatted = _format_tool_payload(data, MAX_TOOL_RESULT_CHARS)
+        return formatted or "No info returned."
     except (asyncio.TimeoutError, httpx.TimeoutException) as exc:
         logger.warning("Tool call to %s timed out: %s", path, exc)
-        return "Couldn't pull that info right now."
+        return "That lookup took too long. Ask me again in a moment."
     except httpx.HTTPStatusError as exc:
         status_code = exc.response.status_code if exc.response is not None else "unknown"
         logger.warning("Tool call to %s returned HTTP %s: %s", path, status_code, exc)
-        return "Couldn't pull that info right now."
+        return "I hit a snag pulling that right now."
     except Exception as exc:
         logger.warning("Tool call to %s failed: %s", path, exc)
-        return "Couldn't pull that info right now."
+        return "I hit a snag pulling that right now."
 
 
 class CoraPhoneAgent(Agent):
@@ -500,7 +505,7 @@ async def entrypoint(ctx: JobContext) -> None:
         try:
             await asyncio.wait_for(
                 session.generate_reply(
-                    instructions="Greet the caller casually in one short sentence. Never say 'How may I help you today?' or 'How may I assist you today?'."
+                    instructions="Greet the caller casually in one short sentence like 'Hey, what's up?' or 'Hey, what's new?'. Never say 'How may I help you today?' or 'How may I assist you today?'."
                 ),
                 timeout=8.0,
             )

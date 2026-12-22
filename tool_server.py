@@ -11,6 +11,8 @@ from pydantic import BaseModel
 DB_PATH = os.getenv("USAGE_DB_PATH", "/data/usage_tracker.db")
 MONTHLY_LIMIT_MINUTES = int(os.getenv("MONTHLY_LIMIT_MINUTES", "1000"))
 WARNING_THRESHOLD_MINUTES = int(os.getenv("WARNING_THRESHOLD_MINUTES", "800"))
+HOST = os.getenv("HOST", "0.0.0.0")
+PORT = int(os.getenv("PORT", "8080"))
 
 app = FastAPI(title="Telephone Assistant Tools")
 
@@ -83,6 +85,12 @@ def _get_connection() -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     _ensure_schema_and_backfill(conn)
     return conn
+
+
+@app.on_event("startup")
+def on_startup() -> None:
+    conn = _get_connection()
+    conn.close()
 
 
 @app.get("/health")
@@ -178,3 +186,9 @@ def get_usage(month_key: Optional[str] = None) -> dict[str, Any]:
         "limit_reached": minutes_used >= MONTHLY_LIMIT_MINUTES,
         "updated_at": updated_at,
     }
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run("tool_server:app", host=HOST, port=PORT, log_level="info")

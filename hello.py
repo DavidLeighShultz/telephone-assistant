@@ -352,8 +352,8 @@ async def entrypoint(ctx: JobContext) -> None:
         dtmf_sent = await dtmf_task
     except asyncio.CancelledError:
         dtmf_sent = False
-    if dtmf_sent:
-        await asyncio.sleep(max(0.0, POST_DTMF_PAUSE_SEC))
+    _ = dtmf_sent
+    await asyncio.sleep(max(0.0, POST_DTMF_PAUSE_SEC))
     try:
         await asyncio.wait_for(
             session.generate_reply(

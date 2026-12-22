@@ -31,6 +31,7 @@ TOOL_API_KEY = os.getenv("TOOL_API_KEY", "").strip()
 DTMF_DELAY_SEC = float(os.getenv("DTMF_DELAY_SEC", "20.0"))
 DTMF_DIGIT = (os.getenv("DTMF_DIGIT", "1").strip()[:1] or "1")
 POST_DTMF_PAUSE_SEC = float(os.getenv("POST_DTMF_PAUSE_SEC", "7.0"))
+TOTAL_STARTUP_BUDGET_SEC = float(os.getenv("TOTAL_STARTUP_BUDGET_SEC", "27.0"))
 TOOL_TIMEOUT_SEC = float(os.getenv("TOOL_TIMEOUT_SEC", "4.5"))
 MAX_TOOL_RESULT_CHARS = int(os.getenv("MAX_TOOL_RESULT_CHARS", "1200"))
 LA_TZ = ZoneInfo("America/Los_Angeles")
@@ -252,10 +253,67 @@ class CoraPhoneAgent(Agent):
 server = AgentServer()
 
 
-async def _wait_for_sip_participant(room: rtc.Room, timeout_sec: float = 15.0) -> str | None:
+def _is_room_connected(room: rtc.Room) -> bool:
+    conn_state = getattr(room, "connection_state", None)
+    if conn_state is not None and str(conn_state).lower().endswith("disconnected"):
+        return False
+    return True
+
+
+def _has_sip_participant(room: rtc.Room) -> str | None:
     for participant in room.remote_participants.values():
         if participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_SIP:
             return participant.identity
+    return None
+
+
+async def _sleep_interruptible(
+    seconds: float,
+    disconnect_event: asyncio.Event,
+    room: rtc.Room,
+) -> bool:
+    """Sleep up to `seconds`, returning False immediately if disconnected or cancelled."""
+    remaining = max(0.0, seconds)
+    if remaining <= 0.0:
+        return _is_room_connected(room) and not disconnect_event.is_set()
+
+    sleep_task = asyncio.create_task(asyncio.sleep(remaining))
+    wait_task = asyncio.create_task(disconnect_event.wait())
+    try:
+        done, pending = await asyncio.wait(
+            {sleep_task, wait_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for task in pending:
+            task.cancel()
+            try:
+                await task
+            except BaseException:
+                pass
+        if wait_task in done or disconnect_event.is_set() or not _is_room_connected(room):
+            return False
+        return True
+    except asyncio.CancelledError:
+        for task in (sleep_task, wait_task):
+            if not task.done():
+                task.cancel()
+                try:
+                    await task
+                except BaseException:
+                    pass
+        raise
+
+
+async def _wait_for_sip_participant(
+    room: rtc.Room,
+    disconnect_event: asyncio.Event,
+    timeout_sec: float = 15.0,
+) -> str | None:
+    existing = _has_sip_participant(room)
+    if existing:
+        return existing
+    if disconnect_event.is_set() or not _is_room_connected(room):
+        return None
 
     loop = asyncio.get_running_loop()
     found: asyncio.Future[str] = loop.create_future()
@@ -264,30 +322,29 @@ async def _wait_for_sip_participant(room: rtc.Room, timeout_sec: float = 15.0) -
         if participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_SIP and not found.done():
             found.set_result(participant.identity)
 
+    def _on_disconnected(*_args: object) -> None:
+        disconnect_event.set()
+        if not found.done():
+            found.cancel()
+
     room.on("participant_connected", _on_participant_connected)
+    room.on("disconnected", _on_disconnected)
     try:
-        return await asyncio.wait_for(found, timeout=timeout_sec)
-    except asyncio.TimeoutError:
-        return None
+        return await asyncio.wait_for(found, timeout=max(0.0, timeout_sec))
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+        return _has_sip_participant(room) if not disconnect_event.is_set() else None
     finally:
         room.off("participant_connected", _on_participant_connected)
+        room.off("disconnected", _on_disconnected)
 
 
-async def _send_dtmf_once(ctx: JobContext) -> bool:
-    room = ctx.room
+async def _dispatch_dtmf_once(room: rtc.Room, sip_identity: str) -> bool:
     lk_url = os.getenv("LIVEKIT_URL", "").strip()
     lk_key = os.getenv("LIVEKIT_API_KEY", "").strip()
     lk_secret = os.getenv("LIVEKIT_API_SECRET", "").strip()
     if not (lk_url and lk_key and lk_secret and room.name):
         logger.warning("Missing LiveKit credentials or room name; skipping DTMF.")
         return False
-
-    sip_identity = await _wait_for_sip_participant(room, timeout_sec=15.0)
-    if not sip_identity:
-        logger.info("No SIP participant joined within 15s; skipping DTMF.")
-        return False
-
-    await asyncio.sleep(max(0.0, DTMF_DELAY_SEC))
 
     async with api.LiveKitAPI(lk_url, lk_key, lk_secret) as lkapi:
         sip_service = lkapi.sip
@@ -314,13 +371,23 @@ async def _send_dtmf_once(ctx: JobContext) -> bool:
 async def entrypoint(ctx: JobContext) -> None:
     start_ts = time.monotonic()
     await ctx.connect()
-    dtmf_task = asyncio.create_task(_send_dtmf_once(ctx))
 
-    session = AgentSession(
-        llm=google.realtime.RealtimeModel(voice="Kore"),
-    )
+    room = ctx.room
+    disconnect_event = asyncio.Event()
+
+    def _on_room_disconnected(*_args: object) -> None:
+        disconnect_event.set()
+
+    def _on_participant_disconnected(participant: rtc.RemoteParticipant) -> None:
+        if participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_SIP:
+            disconnect_event.set()
+
+    room.on("disconnected", _on_room_disconnected)
+    room.on("participant_disconnected", _on_participant_disconnected)
 
     logged = False
+    session_started = False
+    session: Optional[AgentSession] = None
 
     async def _log_usage() -> None:
         nonlocal logged
@@ -336,33 +403,97 @@ async def entrypoint(ctx: JobContext) -> None:
         _http_client_loop = None
 
     async def _on_shutdown() -> None:
-        if not dtmf_task.done():
-            dtmf_task.cancel()
-            try:
-                await dtmf_task
-            except BaseException:
-                pass
+        disconnect_event.set()
         await _log_usage()
 
     ctx.add_shutdown_callback(_on_shutdown)
 
-    await session.start(agent=CoraPhoneAgent(), room=ctx.room)
-
     try:
-        dtmf_sent = await dtmf_task
-    except asyncio.CancelledError:
-        dtmf_sent = False
-    _ = dtmf_sent
-    await asyncio.sleep(max(0.0, POST_DTMF_PAUSE_SEC))
-    try:
-        await asyncio.wait_for(
-            session.generate_reply(
-                instructions="Greet the caller casually in one short sentence. Never say 'How may I help you today?' or 'How may I assist you today?'."
-            ),
-            timeout=8.0,
+        # Step 1: Wait for SIP participant (bounded by remaining startup budget).
+        elapsed_since_answer = time.monotonic() - start_ts
+        remaining_budget = max(0.0, TOTAL_STARTUP_BUDGET_SEC - elapsed_since_answer)
+        sip_wait_timeout = min(15.0, remaining_budget)
+        sip_identity = await _wait_for_sip_participant(
+            room,
+            disconnect_event,
+            timeout_sec=sip_wait_timeout,
         )
-    except asyncio.TimeoutError:
-        logger.warning("Initial greeting timed out; continuing live session.")
+        if disconnect_event.is_set() or not _is_room_connected(room):
+            logger.info("Caller disconnected before DTMF; exiting cleanly.")
+            return
+        if not sip_identity:
+            logger.info("No SIP participant joined within startup budget; skipping DTMF.")
+
+        # Step 2: Wait for DTMF_DELAY_SEC (capped so we stay inside the 27s total budget).
+        elapsed_since_answer = time.monotonic() - start_ts
+        remaining_before_dtmf = max(0.0, TOTAL_STARTUP_BUDGET_SEC - elapsed_since_answer)
+        dtmf_wait = min(max(0.0, DTMF_DELAY_SEC), remaining_before_dtmf)
+        if not await _sleep_interruptible(dtmf_wait, disconnect_event, room):
+            logger.info("Caller disconnected during DTMF delay; exiting cleanly.")
+            return
+
+        # Step 3: Send DTMF once if SIP participant is present and still connected.
+        if sip_identity and not disconnect_event.is_set() and _is_room_connected(room):
+            try:
+                await _dispatch_dtmf_once(room, sip_identity)
+            except asyncio.CancelledError:
+                logger.info("DTMF dispatch cancelled due to hangup; exiting cleanly.")
+                return
+            except Exception as exc:
+                logger.warning("DTMF dispatch failed: %s", exc)
+
+        if disconnect_event.is_set() or not _is_room_connected(room):
+            logger.info("Caller disconnected after DTMF; exiting cleanly.")
+            return
+
+        # Step 4: Post-DTMF pause, capped so total elapsed time from answer <= 27s.
+        elapsed_since_answer = time.monotonic() - start_ts
+        remaining_before_start = max(0.0, TOTAL_STARTUP_BUDGET_SEC - elapsed_since_answer)
+        post_dtmf_wait = min(max(0.0, POST_DTMF_PAUSE_SEC), remaining_before_start)
+        if not await _sleep_interruptible(post_dtmf_wait, disconnect_event, room):
+            logger.info("Caller disconnected during post-DTMF pause; exiting cleanly.")
+            return
+
+        # Final check before Option B AgentSession start.
+        if disconnect_event.is_set() or not _is_room_connected(room) or _has_sip_participant(room) is None:
+            logger.info("Caller no longer in room before AgentSession start; exiting cleanly.")
+            return
+
+        # Step 5: Option B — Start AgentSession only after the gated startup window completes.
+        session = AgentSession(
+            llm=google.realtime.RealtimeModel(voice="Kore"),
+        )
+        await session.start(agent=CoraPhoneAgent(), room=room)
+        session_started = True
+
+        if disconnect_event.is_set() or not _is_room_connected(room):
+            logger.info("Caller disconnected right after AgentSession start; skipping greeting.")
+            return
+
+        # Step 6: Greet once on a live, connected session.
+        try:
+            await asyncio.wait_for(
+                session.generate_reply(
+                    instructions="Greet the caller casually in one short sentence. Never say 'How may I help you today?' or 'How may I assist you today?'."
+                ),
+                timeout=8.0,
+            )
+        except asyncio.TimeoutError:
+            logger.warning("Initial greeting timed out; continuing live session.")
+        except RuntimeError as exc:
+            logger.info("Skipping greeting because session is no longer running: %s", exc)
+    except asyncio.CancelledError:
+        logger.info("Entrypoint cancelled during startup; exiting cleanly.")
+    finally:
+        room.off("disconnected", _on_room_disconnected)
+        room.off("participant_disconnected", _on_participant_disconnected)
+        if session_started and session is not None:
+            try:
+                aclose = getattr(session, "aclose", None)
+                if callable(aclose) and (disconnect_event.is_set() or not _is_room_connected(room)):
+                    await aclose()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

@@ -303,6 +303,7 @@ class LogCallRequest(BaseModel):
 class EmailReadRequest(BaseModel):
     max_results: int = 5
     query: str = "is:unread"
+    label: Optional[str] = None
 
 
 class EmailSendRequest(BaseModel):
@@ -313,6 +314,9 @@ class EmailSendRequest(BaseModel):
 
 class EmailTrashRequest(BaseModel):
     message_id: str = ""
+    message_ids: List[str] = []
+    query: str = ""
+    max_results: int = 10
 
 
 class SmsSendRequest(BaseModel):
@@ -826,6 +830,115 @@ async def trash_email(
         return {"error": err, "result": f"Couldn't trash email: {err}"}
 
     return {"id": (data or {}).get("id", msg_id), "result": f"Moved email {msg_id} to trash."}
+
+
+@app.post("/tools/read_spam_emails")
+async def read_spam_emails(
+    req: EmailReadRequest, x_api_key: Optional[str] = Header(default=None)
+) -> Dict[str, Any]:
+    _verify_api_key(x_api_key)
+    max_results = max(1, min(int(req.max_results or 5), 20))
+    q = (req.query or "").strip()
+    params: Dict[str, Any] = {
+        "maxResults": max_results,
+        "labelIds": ["SPAM"],
+    }
+    if q:
+        params["q"] = q
+    data, err = await _gmail_request("GET", "/messages", params=params)
+    if err:
+        return {"error": err, "result": f"Couldn't read spam emails: {err}"}
+
+    msg_refs = data.get("messages") or [] if isinstance(data, dict) else []
+    if not msg_refs:
+        return {"messages": [], "result": "No matching spam emails found."}
+
+    messages_out: List[Dict[str, str]] = []
+    lines: List[str] = []
+    for ref in msg_refs[:max_results]:
+        msg_id = ref.get("id")
+        if not msg_id:
+            continue
+        detail, derr = await _gmail_request(
+            "GET", f"/messages/{msg_id}", params={"format": "full"}
+        )
+        if derr or not isinstance(detail, dict):
+            continue
+        headers = (detail.get("payload") or {}).get("headers") or []
+        subject = _extract_header(headers, "Subject") or "(no subject)"
+        sender = _extract_header(headers, "From") or "(unknown sender)"
+        date_str = _extract_header(headers, "Date") or ""
+        snippet = (detail.get("snippet") or "").strip()
+        body_text = _extract_message_body(detail.get("payload") or {})[:800]
+        messages_out.append({
+            "id": msg_id,
+            "from": sender,
+            "subject": subject,
+            "date": date_str,
+            "snippet": snippet,
+            "body": body_text,
+        })
+        lines.append(f"- [{msg_id}] From: {sender} | Subject: {subject} | {snippet or body_text[:180]}")
+
+    summary = "\n".join(lines) if lines else "No matching spam emails found."
+    return {"messages": messages_out, "result": summary}
+
+
+@app.post("/tools/trash_emails")
+async def trash_emails(
+    req: EmailTrashRequest, x_api_key: Optional[str] = Header(default=None)
+) -> Dict[str, Any]:
+    _verify_api_key(x_api_key)
+    target_ids: List[str] = []
+    for mid in (req.message_ids or []):
+        cleaned = (mid or "").strip()
+        if cleaned and cleaned not in target_ids:
+            target_ids.append(cleaned)
+    single_id = (req.message_id or "").strip()
+    if single_id and single_id not in target_ids:
+        target_ids.append(single_id)
+
+    q = (req.query or "").strip()
+    max_results = max(1, min(int(req.max_results or 10), 20))
+    if not target_ids and q:
+        listed, lerr = await _gmail_request(
+            "GET", "/messages", params={"q": q, "maxResults": max_results}
+        )
+        if lerr:
+            return {"error": lerr, "result": f"Couldn't find emails to trash: {lerr}"}
+        for ref in (listed or {}).get("messages") or []:
+            mid = (ref.get("id") or "").strip()
+            if mid and mid not in target_ids:
+                target_ids.append(mid)
+
+    if not target_ids:
+        return {"trashed": [], "result": "No matching emails found to move to trash."}
+
+    trashed_ids: List[str] = []
+    errors: List[str] = []
+    for mid in target_ids[:max_results]:
+        _, err = await _gmail_request("POST", f"/messages/{mid}/trash")
+        if err:
+            errors.append(f"{mid}: {err}")
+        else:
+            trashed_ids.append(mid)
+
+    if trashed_ids and not errors:
+        return {
+            "trashed": trashed_ids,
+            "result": f"Moved {len(trashed_ids)} email(s) to trash.",
+        }
+    if trashed_ids and errors:
+        return {
+            "trashed": trashed_ids,
+            "errors": errors,
+            "result": f"Moved {len(trashed_ids)} email(s) to trash, with {len(errors)} error(s).",
+        }
+    return {
+        "trashed": [],
+        "errors": errors,
+        "result": f"Couldn't trash emails: {'; '.join(errors)}",
+    }
 
 
 @app.post("/tools/send_sms")

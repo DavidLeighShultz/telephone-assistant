@@ -227,7 +227,7 @@ class CoraPhoneAgent(Agent):
         return str(data.get("result") or data.get("summary") or "")
 
 
-server = AgentServer(agent_name="voice-assistant")
+server = AgentServer()
 
 
 async def _dispatch_dtmf_once(ctx: JobContext) -> None:

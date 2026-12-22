@@ -401,7 +401,9 @@ async def _dispatch_dtmf_once(room: rtc.Room, sip_identity: str) -> bool:
 @server.rtc_session(agent_name="voice-assistant")
 async def entrypoint(ctx: JobContext) -> None:
     start_ts = time.monotonic()
+    # Connect immediately so the room answers on the first ring without pre-connect delay.
     await ctx.connect()
+    logger.info("Room connected at t=0.00s; starting 27s silent gate (caller audio & greeting blocked).")
 
     room = ctx.room
     disconnect_event = asyncio.Event()
@@ -440,20 +442,19 @@ async def entrypoint(ctx: JobContext) -> None:
     ctx.add_shutdown_callback(_on_shutdown)
 
     try:
-        # Step 1: Wait for SIP participant (bounded by remaining startup budget).
-        elapsed_since_answer = time.monotonic() - start_ts
-        remaining_budget = max(0.0, TOTAL_STARTUP_BUDGET_SEC - elapsed_since_answer)
-        sip_wait_timeout = min(15.0, remaining_budget)
-        sip_identity = await _wait_for_sip_participant(
-            room,
-            disconnect_event,
-            timeout_sec=sip_wait_timeout,
-        )
+        # Step 1: Quick non-blocking SIP check; never delay the 27s silent gate.
+        sip_identity = _has_sip_participant(room)
+        if not sip_identity and not disconnect_event.is_set() and _is_room_connected(room):
+            sip_identity = await _wait_for_sip_participant(
+                room,
+                disconnect_event,
+                timeout_sec=1.5,
+            )
         if disconnect_event.is_set() or not _is_room_connected(room):
             logger.info("Caller disconnected before DTMF; exiting cleanly.")
             return
         if not sip_identity:
-            logger.info("No SIP participant joined within startup budget; skipping DTMF.")
+            logger.info("No SIP participant joined yet; continuing 27s gate anyway.")
 
         # Step 2: Wait for DTMF_DELAY_SEC (capped so we stay inside the 27s total budget).
         elapsed_since_answer = time.monotonic() - start_ts
@@ -485,8 +486,14 @@ async def entrypoint(ctx: JobContext) -> None:
             logger.info("Caller disconnected during post-DTMF pause; exiting cleanly.")
             return
 
-        # Final check before Option B AgentSession start.
-        if disconnect_event.is_set() or not _is_room_connected(room) or _has_sip_participant(room) is None:
+        # Enforce full 27-second gate from connect before unblocking caller audio or greeting.
+        elapsed_total = time.monotonic() - start_ts
+        if elapsed_total < TOTAL_STARTUP_BUDGET_SEC:
+            if not await _sleep_interruptible(TOTAL_STARTUP_BUDGET_SEC - elapsed_total, disconnect_event, room):
+                logger.info("Caller disconnected during final silent-gate hold; exiting cleanly.")
+                return
+
+        if disconnect_event.is_set() or not _is_room_connected(room):
             logger.info("Caller no longer in room before AgentSession start; exiting cleanly.")
             return
 

@@ -401,6 +401,22 @@ class EmailTrashRequest(BaseModel):
     max_results: int = 10
 
 
+
+class EmailReadFullRequest(BaseModel):
+    message_id: str
+
+
+class EmailReplyRequest(BaseModel):
+    to: str
+    subject: str
+    body: str
+    thread_id: Optional[str] = None
+    confirmed: bool = False
+
+
+class EmailEmptyFolderRequest(BaseModel):
+    confirmed: bool = False
+
 class SmsSendRequest(BaseModel):
     phone: str = ""
     message: str = ""
@@ -2570,6 +2586,134 @@ async def lookup_medication(
         return {"source": fb[0]["source"], "summary": summary, "result": summary}
     msg = f"No label info turned up for '{cleaned}'."
     return {"summary": msg, "result": msg}
+
+
+
+
+@app.post("/tools/read_email_full")
+async def read_email_full(
+    req: EmailReadFullRequest, x_api_key: Optional[str] = Header(default=None)
+) -> Dict[str, Any]:
+    _verify_api_key(x_api_key)
+    msg_id = (req.message_id or "").strip()
+    if not msg_id:
+        return {"error": "Missing message_id", "result": "Need a message_id to read the full email."}
+    try:
+        detail, derr = await asyncio.wait_for(
+            _gmail_request("GET", f"/messages/{msg_id}", params={"format": "full"}),
+            timeout=10.0,
+        )
+    except asyncio.TimeoutError:
+        return {"error": "timeout", "result": "Reading that email timed out."}
+    if derr or not isinstance(detail, dict):
+        return {"error": derr or "not found", "result": f"Couldn't read full email: {derr or 'not found'}"}
+    headers = (detail.get("payload") or {}).get("headers") or []
+    subject = _extract_header(headers, "Subject") or "(no subject)"
+    sender = _extract_header(headers, "From") or "(unknown sender)"
+    date_str = _extract_header(headers, "Date") or ""
+    snippet = (detail.get("snippet") or "").strip()
+    body_text = (_extract_message_body(detail.get("payload") or {}) or snippet).strip()[:4000]
+    return {
+        "id": msg_id,
+        "thread_id": detail.get("threadId", ""),
+        "from": sender,
+        "subject": subject,
+        "date": date_str,
+        "snippet": snippet,
+        "body": body_text,
+        "result": f"From {sender} on {date_str}. Subject: {subject}. {body_text}",
+    }
+
+
+@app.post("/tools/reply_email")
+async def reply_email(
+    req: EmailReplyRequest, x_api_key: Optional[str] = Header(default=None)
+) -> Dict[str, Any]:
+    _verify_api_key(x_api_key)
+    if not req.confirmed:
+        return {"error": "confirmation_required", "result": "Please confirm the recipient, subject, and message body before sending."}
+    to_addr = (req.to or "").strip()
+    subject = (req.subject or "").strip() or "(no subject)"
+    body = req.body or ""
+    if not to_addr:
+        return {"error": "Missing recipient", "result": "Need a recipient email address to send a reply."}
+    msg = EmailMessage()
+    msg["To"] = to_addr
+    msg["Subject"] = subject
+    msg.set_content(body)
+    raw_b64 = base64.urlsafe_b64encode(msg.as_bytes()).decode("utf-8")
+    payload: Dict[str, Any] = {"raw": raw_b64}
+    if req.thread_id:
+        payload["threadId"] = req.thread_id
+    try:
+        data, err = await asyncio.wait_for(
+            _gmail_request("POST", "/messages/send", json_body=payload),
+            timeout=10.0,
+        )
+    except asyncio.TimeoutError:
+        return {"error": "timeout", "result": "Sending the reply timed out."}
+    if err:
+        return {"error": err, "result": f"Couldn't send reply: {err}"}
+    sent_id = (data or {}).get("id", "")
+    return {
+        "verified": True,
+        "id": sent_id,
+        "thread_id": (data or {}).get("threadId", req.thread_id or ""),
+        "result": f"Verified: your reply email to {to_addr} with subject '{subject}' has been sent.",
+    }
+
+
+async def _empty_gmail_label(label_id: str, label_name: str) -> Dict[str, Any]:
+    deleted_count = 0
+    page_token: Optional[str] = None
+    while True:
+        params: Dict[str, Any] = {"labelIds": [label_id], "maxResults": 100, "includeSpamTrash": True}
+        if page_token:
+            params["pageToken"] = page_token
+        data, err = await _gmail_request("GET", "/messages", params=params)
+        if err:
+            return {"error": err, "result": f"Couldn't list {label_name}: {err}"}
+        refs = (data or {}).get("messages") or []
+        ids = [r.get("id") for r in refs if r.get("id")]
+        if ids:
+            _, berr = await _gmail_request("POST", "/messages/batchDelete", json_body={"ids": ids})
+            if berr:
+                return {"error": berr, "result": f"Couldn't empty {label_name}: {berr}"}
+            deleted_count += len(ids)
+        page_token = (data or {}).get("nextPageToken")
+        if not page_token:
+            break
+    return {
+        "emptied": True,
+        "deleted_count": deleted_count,
+        "result": f"{label_name} emptied. Permanently removed {deleted_count} message(s).",
+    }
+
+
+@app.post("/tools/empty_trash")
+async def empty_trash(
+    req: EmailEmptyFolderRequest, x_api_key: Optional[str] = Header(default=None)
+) -> Dict[str, Any]:
+    _verify_api_key(x_api_key)
+    if not req.confirmed:
+        return {"error": "confirmation_required", "result": "Please confirm that you want to permanently empty the trash."}
+    try:
+        return await asyncio.wait_for(_empty_gmail_label("TRASH", "Trash"), timeout=15.0)
+    except asyncio.TimeoutError:
+        return {"error": "timeout", "result": "Emptying the trash timed out."}
+
+
+@app.post("/tools/empty_spam")
+async def empty_spam(
+    req: EmailEmptyFolderRequest, x_api_key: Optional[str] = Header(default=None)
+) -> Dict[str, Any]:
+    _verify_api_key(x_api_key)
+    if not req.confirmed:
+        return {"error": "confirmation_required", "result": "Please confirm that you want to permanently empty the spam folder."}
+    try:
+        return await asyncio.wait_for(_empty_gmail_label("SPAM", "Spam folder"), timeout=15.0)
+    except asyncio.TimeoutError:
+        return {"error": "timeout", "result": "Emptying the spam folder timed out."}
 
 
 @app.get("/health")

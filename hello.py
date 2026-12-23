@@ -349,21 +349,22 @@ async def _sleep_interruptible(
 
 
 async def _dispatch_dtmf_once(room: rtc.Room, sip_identity: Optional[str]) -> None:
+    resolved_identity = sip_identity or _has_sip_participant(room)
     lk_url = os.getenv("LIVEKIT_URL", "").strip()
     lk_key = os.getenv("LIVEKIT_API_KEY", "").strip()
     lk_secret = os.getenv("LIVEKIT_API_SECRET", "").strip()
-    if lk_url and lk_key and lk_secret and room.name and sip_identity:
+    if lk_url and lk_key and lk_secret and room.name and resolved_identity:
         async with api.LiveKitAPI(lk_url, lk_key, lk_secret) as lkapi:
             sip_service = lkapi.sip
             if hasattr(sip_service, "send_dtmf"):
                 await sip_service.send_dtmf(
                     api.SendDTMFRequest(
                         room_name=room.name,
-                        participant_identity=sip_identity,
+                        participant_identity=resolved_identity,
                         digits=DTMF_DIGIT,
                     )
                 )
-                logger.info("Sent DTMF digit '%s' once via sip.send_dtmf.", DTMF_DIGIT)
+                logger.info("Sent DTMF digit '%s' once via sip.send_dtmf to %s.", DTMF_DIGIT, resolved_identity)
                 return
 
     if hasattr(room, "local_participant") and hasattr(room.local_participant, "publish_dtmf"):
@@ -432,7 +433,7 @@ async def entrypoint(ctx: JobContext) -> None:
             logger.info("Caller disconnected during 20s pre-DTMF wait.")
             return
 
-        # 2. Send DTMF "1" once without any if dtmf_sent: skip guard.
+        # 2. Re-check SIP participant right before sending DTMF "1" once (no if dtmf_sent: skip).
         sip_identity = _has_sip_participant(room)
         try:
             await _dispatch_dtmf_once(room, sip_identity)
@@ -456,7 +457,7 @@ async def entrypoint(ctx: JobContext) -> None:
         if disconnect_event.is_set() or not _is_room_connected(room):
             return
 
-        # 5. Unlock audio, start AgentSession, and trigger Cora greeting.
+        # 5. Unlock audio, start AgentSession, and trigger Cora greeting only after SIP is verified.
         room.off("track_published", _on_track_published)
         _set_remote_audio_enabled(room, True)
 

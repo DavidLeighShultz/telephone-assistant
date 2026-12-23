@@ -78,7 +78,7 @@ Style rules:
 - For distances or travel times between two cities or places, always call get_distance.
 - For general lookups, call web_lookup.
 - For call usage totals, call get_usage.
-- For email or texts, say they aren't hooked up yet.
+- For email: when asked if there are any emails, read sender, subject, date, and a short snippet (NEVER speak raw message IDs). Support reading the full email, checking Spam, replying after asking for subject and body and verifying delivery, and confirming before trashing an email, emptying Trash, or emptying Spam. For SMS texts, say they aren't hooked up yet.
 - For ambiguous or uncommon town, street, or business names (such as Elizabethville, Salina, Millersburg, or Citywide), briefly repeat and confirm the spelling or state in one short phrase before reading final details.
 - When calling lookup_business, include the city and state whenever mentioned so the lookup stays accurate.
 """
@@ -227,6 +227,44 @@ class CoraPhoneAgent(Agent):
     async def read_emails(self, context: RunContext, max_results: int = 5) -> str:
         """Check email status."""
         return await _post_tool("/tools/read_emails", {"max_results": max_results})
+
+
+    @function_tool
+    async def read_email_full(self, context: RunContext, message_id: str) -> str:
+        """Read the full body of a specific email."""
+        return await _post_tool("/tools/read_email_full", {"message_id": message_id})
+
+    @function_tool
+    async def reply_to_email(
+        self,
+        context: RunContext,
+        to: str,
+        subject: str,
+        body: str,
+        thread_id: str = "",
+        confirmed: bool = False,
+    ) -> str:
+        """Reply to an email only after explicit confirmation of subject, body, and sending."""
+        if not confirmed:
+            return "Please confirm the recipient, subject, and message body before I send the reply."
+        return await _post_tool(
+            "/tools/reply_email",
+            {"to": to, "subject": subject, "body": body, "thread_id": thread_id or None, "confirmed": True},
+        )
+
+    @function_tool
+    async def empty_trash(self, context: RunContext, confirmed: bool = False) -> str:
+        """Empty the Trash folder only after explicit confirmation."""
+        if not confirmed:
+            return "Please confirm that you want me to permanently empty the trash."
+        return await _post_tool("/tools/empty_trash", {"confirmed": True})
+
+    @function_tool
+    async def empty_spam(self, context: RunContext, confirmed: bool = False) -> str:
+        """Empty the Spam folder only after explicit confirmation."""
+        if not confirmed:
+            return "Please confirm that you want me to permanently empty the spam folder."
+        return await _post_tool("/tools/empty_spam", {"confirmed": True})
 
     @function_tool
     async def send_sms(self, context: RunContext, phone: str, message: str) -> str:

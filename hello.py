@@ -78,7 +78,7 @@ Style rules:
 - For distances or travel times between two cities or places, always call get_distance.
 - For general lookups, call web_lookup.
 - For call usage totals, call get_usage.
-- For email: when asked if there are any emails, read sender, subject, date, and a short snippet (NEVER speak raw message IDs). Support reading the full email, checking Spam, replying after asking for subject and body and verifying delivery, and confirming before trashing an email, emptying Trash, or emptying Spam. For SMS texts, say they aren't hooked up yet.
+- For email or texts, say they aren't hooked up yet.
 - For ambiguous or uncommon town, street, or business names (such as Elizabethville, Salina, Millersburg, or Citywide), briefly repeat and confirm the spelling or state in one short phrase before reading final details.
 - When calling lookup_business, include the city and state whenever mentioned so the lookup stays accurate.
 """
@@ -275,69 +275,122 @@ class CoraPhoneAgent(Agent):
 server = AgentServer()
 
 
-async def _wait_for_sip_participant(room: rtc.Room, timeout_sec: float = 15.0) -> str | None:
+def _find_sip_participant_identity(room: rtc.Room) -> Optional[str]:
     for participant in room.remote_participants.values():
         if participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_SIP:
             return participant.identity
-
-    loop = asyncio.get_running_loop()
-    found: asyncio.Future[str] = loop.create_future()
-
-    def _on_participant_connected(participant: rtc.RemoteParticipant) -> None:
-        if participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_SIP and not found.done():
-            found.set_result(participant.identity)
-
-    room.on("participant_connected", _on_participant_connected)
-    try:
-        return await asyncio.wait_for(found, timeout=timeout_sec)
-    except asyncio.TimeoutError:
-        return None
-    finally:
-        room.off("participant_connected", _on_participant_connected)
+    for participant in room.remote_participants.values():
+        if participant.identity:
+            return participant.identity
+    return None
 
 
-async def _send_dtmf_once(ctx: JobContext) -> bool:
+def _install_caller_audio_lock(room: rtc.Room, lock_state: dict) -> callable:
+    """Suppress/mute incoming remote audio tracks while the 27-second lockout is active."""
+    def _apply_track_lock(publication: rtc.RemoteTrackPublication) -> None:
+        try:
+            if publication.kind == rtc.TrackKind.KIND_AUDIO and hasattr(publication, "set_enabled"):
+                publication.set_enabled(not lock_state["active"])
+        except Exception as exc:
+            logger.debug("Audio track lock toggle skipped: %s", exc)
+
+    def _on_track_published(
+        publication: rtc.RemoteTrackPublication,
+        participant: rtc.RemoteParticipant,
+    ) -> None:
+        if lock_state["active"]:
+            _apply_track_lock(publication)
+
+    def _on_track_subscribed(
+        track: rtc.Track,
+        publication: rtc.RemoteTrackPublication,
+        participant: rtc.RemoteParticipant,
+    ) -> None:
+        if lock_state["active"]:
+            _apply_track_lock(publication)
+
+    for participant in room.remote_participants.values():
+        for pub in participant.track_publications.values():
+            _apply_track_lock(pub)
+
+    room.on("track_published", _on_track_published)
+    room.on("track_subscribed", _on_track_subscribed)
+
+    def _release() -> None:
+        lock_state["active"] = False
+        for participant in room.remote_participants.values():
+            for pub in participant.track_publications.values():
+                try:
+                    if pub.kind == rtc.TrackKind.KIND_AUDIO and hasattr(pub, "set_enabled"):
+                        pub.set_enabled(True)
+                except Exception:
+                    pass
+        try:
+            room.off("track_published", _on_track_published)
+            room.off("track_subscribed", _on_track_subscribed)
+        except Exception:
+            pass
+
+    return _release
+
+
+async def _send_dtmf_once_unconditional(ctx: JobContext) -> bool:
     room = ctx.room
     lk_url = os.getenv("LIVEKIT_URL", "").strip()
     lk_key = os.getenv("LIVEKIT_API_KEY", "").strip()
     lk_secret = os.getenv("LIVEKIT_API_SECRET", "").strip()
     if not (lk_url and lk_key and lk_secret and room.name):
-        logger.warning("Missing LiveKit credentials or room name; skipping DTMF.")
+        logger.warning("Missing LiveKit credentials or room name; skipping DTMF send but keeping 27s lock.")
         return False
 
-    sip_identity = await _wait_for_sip_participant(room, timeout_sec=15.0)
-    if not sip_identity:
-        logger.info("No SIP participant joined within 15s; skipping DTMF.")
-        return False
-
-    await asyncio.sleep(max(0.0, DTMF_DELAY_SEC))
-
-    async with api.LiveKitAPI(lk_url, lk_key, lk_secret) as lkapi:
-        sip_service = lkapi.sip
-        if hasattr(sip_service, "send_dtmf"):
-            await sip_service.send_dtmf(
-                api.SendDTMFRequest(
-                    room_name=room.name,
-                    participant_identity=sip_identity,
-                    digits=DTMF_DIGIT,
+    target_identity = _find_sip_participant_identity(room)
+    try:
+        async with api.LiveKitAPI(lk_url, lk_key, lk_secret) as lkapi:
+            sip_service = lkapi.sip
+            if target_identity and hasattr(sip_service, "send_dtmf"):
+                await sip_service.send_dtmf(
+                    api.SendDTMFRequest(
+                        room_name=room.name,
+                        participant_identity=target_identity,
+                        digits=DTMF_DIGIT,
+                    )
                 )
-            )
-            logger.info("Sent DTMF digit '%s' once via sip.send_dtmf.", DTMF_DIGIT)
+                logger.info("Sent DTMF digit '%s' once via sip.send_dtmf to '%s'.", DTMF_DIGIT, target_identity)
+                return True
+    except Exception as exc:
+        logger.warning("sip.send_dtmf failed (continuing to fallback/lock): %s", exc)
+
+    try:
+        if hasattr(room, "local_participant") and hasattr(room.local_participant, "publish_dtmf"):
+            await room.local_participant.publish_dtmf(code=1, digit=DTMF_DIGIT)
+            logger.info("Sent DTMF digit '%s' once via local_participant.publish_dtmf.", DTMF_DIGIT)
             return True
+    except Exception as exc:
+        logger.warning("local_participant.publish_dtmf failed (continuing lock): %s", exc)
 
-    if hasattr(room, "local_participant") and hasattr(room.local_participant, "publish_dtmf"):
-        await room.local_participant.publish_dtmf(code=1, digit=DTMF_DIGIT)
-        logger.info("Sent DTMF digit '%s' once via local_participant.publish_dtmf.", DTMF_DIGIT)
-        return True
+    return False
 
-    raise RuntimeError("No DTMF send method available on LiveKitAPI.sip or local_participant")
+
+async def _run_locked_27s_sequence(ctx: JobContext) -> None:
+    """Mandatory sequence: 20s caller audio block -> DTMF 1 -> 7s caller audio block."""
+    lock_state = {"active": True}
+    release_audio_lock = _install_caller_audio_lock(ctx.room, lock_state)
+    try:
+        logger.info("Starting mandatory %.1fs pre-DTMF caller audio lockout.", DTMF_DELAY_SEC)
+        await asyncio.sleep(max(0.0, DTMF_DELAY_SEC))
+        await _send_dtmf_once_unconditional(ctx)
+        logger.info("Starting mandatory %.1fs post-DTMF caller audio lockout.", POST_DTMF_PAUSE_SEC)
+        await asyncio.sleep(max(0.0, POST_DTMF_PAUSE_SEC))
+    finally:
+        release_audio_lock()
+        logger.info("27-second caller audio lockout released; Cora greeting starting.")
 
 
 @server.rtc_session(agent_name="voice-assistant")
 async def entrypoint(ctx: JobContext) -> None:
     start_ts = time.monotonic()
     await ctx.connect()
-    dtmf_task = asyncio.create_task(_send_dtmf_once(ctx))
+    sequence_task = asyncio.create_task(_run_locked_27s_sequence(ctx))
 
     session = AgentSession(
         llm=google.realtime.RealtimeModel(voice="Kore"),
@@ -359,23 +412,23 @@ async def entrypoint(ctx: JobContext) -> None:
         _http_client_loop = None
 
     async def _on_shutdown() -> None:
-        if not dtmf_task.done():
-            dtmf_task.cancel()
+        if not sequence_task.done():
+            sequence_task.cancel()
             try:
-                await dtmf_task
+                await sequence_task
             except BaseException:
                 pass
         await _log_usage()
 
     ctx.add_shutdown_callback(_on_shutdown)
 
-    await session.start(agent=CoraPhoneAgent(), room=ctx.room)
+    # Hold session start until the unconditional 27s sequence finishes so Cora cannot speak early
     try:
-        dtmf_sent = await dtmf_task
+        await sequence_task
     except asyncio.CancelledError:
-        dtmf_sent = False
-    if dtmf_sent:
-        await asyncio.sleep(max(0.0, POST_DTMF_PAUSE_SEC))
+        return
+
+    await session.start(agent=CoraPhoneAgent(), room=ctx.room)
     await session.generate_reply(
         instructions="Greet the caller casually in one short sentence. Never say 'How may I help you today?' or 'How may I assist you today?'."
     )

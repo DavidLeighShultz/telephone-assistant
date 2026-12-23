@@ -300,7 +300,7 @@ def _has_sip_participant(room: rtc.Room) -> str | None:
 
 
 def _set_remote_audio_enabled(room: rtc.Room, enabled: bool) -> None:
-    """Best-effort mute/unmute of remote SIP audio tracks during the silent gate."""
+    """Mute/unmute remote SIP audio tracks during the silent gate."""
     for participant in room.remote_participants.values():
         if participant.kind != rtc.ParticipantKind.PARTICIPANT_KIND_SIP:
             continue
@@ -348,41 +348,7 @@ async def _sleep_interruptible(
         raise
 
 
-async def _wait_for_sip_participant(
-    room: rtc.Room,
-    disconnect_event: asyncio.Event,
-    timeout_sec: float = 15.0,
-) -> str | None:
-    existing = _has_sip_participant(room)
-    if existing:
-        return existing
-    if disconnect_event.is_set() or not _is_room_connected(room):
-        return None
-
-    loop = asyncio.get_running_loop()
-    found: asyncio.Future[str] = loop.create_future()
-
-    def _on_participant_connected(participant: rtc.RemoteParticipant) -> None:
-        if participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_SIP and not found.done():
-            found.set_result(participant.identity)
-
-    def _on_disconnected(*_args: object) -> None:
-        disconnect_event.set()
-        if not found.done():
-            found.cancel()
-
-    room.on("participant_connected", _on_participant_connected)
-    room.on("disconnected", _on_disconnected)
-    try:
-        return await asyncio.wait_for(found, timeout=max(0.0, timeout_sec))
-    except (asyncio.TimeoutError, asyncio.CancelledError):
-        return _has_sip_participant(room) if not disconnect_event.is_set() else None
-    finally:
-        room.off("participant_connected", _on_participant_connected)
-        room.off("disconnected", _on_disconnected)
-
-
-async def _dispatch_dtmf_once(room: rtc.Room, sip_identity: Optional[str]) -> bool:
+async def _dispatch_dtmf_once(room: rtc.Room, sip_identity: Optional[str]) -> None:
     lk_url = os.getenv("LIVEKIT_URL", "").strip()
     lk_key = os.getenv("LIVEKIT_API_KEY", "").strip()
     lk_secret = os.getenv("LIVEKIT_API_SECRET", "").strip()
@@ -398,21 +364,20 @@ async def _dispatch_dtmf_once(room: rtc.Room, sip_identity: Optional[str]) -> bo
                     )
                 )
                 logger.info("Sent DTMF digit '%s' once via sip.send_dtmf.", DTMF_DIGIT)
-                return True
+                return
 
     if hasattr(room, "local_participant") and hasattr(room.local_participant, "publish_dtmf"):
         await room.local_participant.publish_dtmf(code=1, digit=DTMF_DIGIT)
         logger.info("Sent DTMF digit '%s' once via local_participant.publish_dtmf.", DTMF_DIGIT)
-        return True
+        return
 
     logger.warning("No DTMF send method available; continuing unconditional 27s sequence.")
-    return False
 
 
 @server.rtc_session(agent_name="voice-assistant")
 async def entrypoint(ctx: JobContext) -> None:
     start_ts = time.monotonic()
-    # Connect immediately so the room answers on the first ring.
+    # Connect immediately on first ring.
     await ctx.connect()
     logger.info("Room connected; starting unconditional 27s silent gate.")
 
@@ -462,20 +427,13 @@ async def entrypoint(ctx: JobContext) -> None:
     ctx.add_shutdown_callback(_on_shutdown)
 
     try:
-        # 1. Quick non-blocking SIP identity check (never skips DTMF or the 27s gate).
-        sip_identity = _has_sip_participant(room)
-        if not sip_identity and not disconnect_event.is_set() and _is_room_connected(room):
-            sip_identity = await _wait_for_sip_participant(room, disconnect_event, timeout_sec=1.5)
-        _set_remote_audio_enabled(room, False)
-
-        # 2. Unconditional 20s pre-DTMF wait (capped to TOTAL_STARTUP_BUDGET_SEC).
-        elapsed = time.monotonic() - start_ts
-        dtmf_wait = min(max(0.0, DTMF_DELAY_SEC), max(0.0, TOTAL_STARTUP_BUDGET_SEC - elapsed))
-        if not await _sleep_interruptible(dtmf_wait, disconnect_event, room):
+        # 1. Unconditional 20s wait before sending DTMF "1".
+        if not await _sleep_interruptible(DTMF_DELAY_SEC, disconnect_event, room):
             logger.info("Caller disconnected during 20s pre-DTMF wait.")
             return
 
-        # 3. Unconditional DTMF "1" send once (no if dtmf_sent: skip).
+        # 2. Send DTMF "1" once without any if dtmf_sent: skip guard.
+        sip_identity = _has_sip_participant(room)
         try:
             await _dispatch_dtmf_once(room, sip_identity)
         except asyncio.CancelledError:
@@ -483,14 +441,12 @@ async def entrypoint(ctx: JobContext) -> None:
         except Exception as exc:
             logger.warning("DTMF send error (continuing unconditional gate): %s", exc)
 
-        # 4. Unconditional 7s post-DTMF pause (never gated on dtmf_sent).
-        elapsed = time.monotonic() - start_ts
-        post_wait = min(max(0.0, POST_DTMF_PAUSE_SEC), max(0.0, TOTAL_STARTUP_BUDGET_SEC - elapsed))
-        if not await _sleep_interruptible(post_wait, disconnect_event, room):
+        # 3. Unconditional 7s pause for Securus recording.
+        if not await _sleep_interruptible(POST_DTMF_PAUSE_SEC, disconnect_event, room):
             logger.info("Caller disconnected during 7s post-DTMF pause.")
             return
 
-        # 5. Enforce full 27s silent gate from connect before unblocking audio or starting session.
+        # 4. Enforce full 27s gate from connect before starting AgentSession or greeting.
         elapsed = time.monotonic() - start_ts
         if elapsed < TOTAL_STARTUP_BUDGET_SEC:
             if not await _sleep_interruptible(TOTAL_STARTUP_BUDGET_SEC - elapsed, disconnect_event, room):
@@ -500,7 +456,7 @@ async def entrypoint(ctx: JobContext) -> None:
         if disconnect_event.is_set() or not _is_room_connected(room):
             return
 
-        # 6. Unlock remote audio and start AgentSession + Cora greeting.
+        # 5. Unlock audio, start AgentSession, and trigger Cora greeting.
         room.off("track_published", _on_track_published)
         _set_remote_audio_enabled(room, True)
 

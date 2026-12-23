@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import os
 import time
@@ -14,6 +15,7 @@ from livekit.agents import (
     AgentServer,
     AgentSession,
     JobContext,
+    RoomInputOptions,
     RunContext,
     cli,
     function_tool,
@@ -31,6 +33,7 @@ TOOL_API_KEY = os.getenv("TOOL_API_KEY", "").strip()
 DTMF_DELAY_SEC = float(os.getenv("DTMF_DELAY_SEC", "20.0"))
 DTMF_DIGIT = (os.getenv("DTMF_DIGIT", "1").strip()[:1] or "1")
 POST_DTMF_PAUSE_SEC = float(os.getenv("POST_DTMF_PAUSE_SEC", "7.0"))
+TOTAL_STARTUP_BUDGET_SEC = float(os.getenv("TOTAL_STARTUP_BUDGET_SEC", "27.0"))
 TOOL_TIMEOUT_SEC = float(os.getenv("TOOL_TIMEOUT_SEC", "4.5"))
 MAX_TOOL_RESULT_CHARS = int(os.getenv("MAX_TOOL_RESULT_CHARS", "1200"))
 LA_TZ = ZoneInfo("America/Los_Angeles")
@@ -64,6 +67,11 @@ Identity & loop rules:
 - Your name is Cora. If asked who you are or what your name is, say your name is Cora.
 - Make at most one tool call per question. If a tool returns no data, times out, or says it couldn't find the answer, immediately tell the caller in one short sentence and stop—never keep retrying silently.
 
+Email safety rules (STRICT):
+- Never send or reply to an email automatically.
+- Before calling send_email, you MUST read back the recipient email address ("to"), the subject, and the exact body to the caller and wait for their explicit "yes" confirmation.
+- If the caller asks to reply to an email, NEVER draft or send the reply until the caller explicitly dictates what they want to say, and then still read back the recipient address, subject, and body for explicit "yes" confirmation before calling send_email.
+
 Style rules:
 - Talk casual and direct, like a real person on the phone.
 - Never say "How may I help you today?" or "How may I assist you today?".
@@ -78,8 +86,11 @@ Style rules:
 - For distances or travel times between two cities or places, always call get_distance.
 - For general lookups, call web_lookup.
 - For call usage totals, call get_usage.
-- For email or texts, say they aren't hooked up yet.
-- For ambiguous or uncommon town, street, or business names (such as Elizabethville, Salina, Millersburg, or Citywide), briefly repeat and confirm the spelling or state in one short phrase before reading final details.
+- To check or read Gmail messages, call read_emails.
+- To check or read the Gmail Spam folder, call read_spam_emails.
+- To send an email, call send_email ONLY after explicit read-back confirmation.
+- To move emails to Trash, call trash_emails with the message_ids or query (only after the caller explicitly asks to trash/delete them).
+- For texts, call send_sms.
 - When calling lookup_business, include the city and state whenever mentioned so the lookup stays accurate.
 """
 
@@ -103,26 +114,34 @@ async def _post_tool(path: str, payload: dict) -> str:
     headers = {"Content-Type": "application/json"}
     if TOOL_API_KEY:
         headers["x-api-key"] = TOOL_API_KEY
+    effective_timeout = min(TOOL_TIMEOUT_SEC, 4.0) if path != "/tools/log_call" else min(TOOL_TIMEOUT_SEC, 3.0)
     try:
+        req_start = time.monotonic()
         client = _get_http_client()
         resp = await asyncio.wait_for(
             client.post(url, json=payload, headers=headers),
-            timeout=TOOL_TIMEOUT_SEC,
+            timeout=effective_timeout,
         )
+        elapsed_ms = (time.monotonic() - req_start) * 1000.0
+        if elapsed_ms > 1500.0:
+            logger.warning("Slow tool call %s took %.1f ms", path, elapsed_ms)
         resp.raise_for_status()
-        raw_text = resp.text
-        data = await asyncio.to_thread(lambda: __import__("json").loads(raw_text) if raw_text else {})
-        return await asyncio.to_thread(_format_tool_payload, data, MAX_TOOL_RESULT_CHARS)
+        raw_text = resp.text or ""
+        if not raw_text:
+            return "No info returned."
+        data = json.loads(raw_text)
+        formatted = _format_tool_payload(data, MAX_TOOL_RESULT_CHARS)
+        return formatted or "No info returned."
     except (asyncio.TimeoutError, httpx.TimeoutException) as exc:
         logger.warning("Tool call to %s timed out: %s", path, exc)
-        return "Couldn't pull that info right now."
+        return "That lookup took too long. Ask me again in a moment."
     except httpx.HTTPStatusError as exc:
         status_code = exc.response.status_code if exc.response is not None else "unknown"
         logger.warning("Tool call to %s returned HTTP %s: %s", path, status_code, exc)
-        return "Couldn't pull that info right now."
+        return "I hit a snag pulling that right now."
     except Exception as exc:
         logger.warning("Tool call to %s failed: %s", path, exc)
-        return "Couldn't pull that info right now."
+        return "I hit a snag pulling that right now."
 
 
 class CoraPhoneAgent(Agent):
@@ -224,179 +243,204 @@ class CoraPhoneAgent(Agent):
         return await _post_tool("/tools/get_usage", {})
 
     @function_tool
-    async def read_emails(self, context: RunContext, max_results: int = 5) -> str:
-        """Check email status."""
-        return await _post_tool("/tools/read_emails", {"max_results": max_results})
-
-
-    @function_tool
-    async def read_email_full(self, context: RunContext, message_id: str) -> str:
-        """Read the full body of a specific email."""
-        return await _post_tool("/tools/read_email_full", {"message_id": message_id})
+    async def read_emails(self, context: RunContext, max_results: int = 5, query: str = "") -> str:
+        """Read recent Gmail messages or search inbox."""
+        return await _post_tool("/tools/read_emails", {"max_results": max_results, "query": query})
 
     @function_tool
-    async def reply_to_email(
-        self,
-        context: RunContext,
-        to: str,
-        subject: str,
-        body: str,
-        thread_id: str = "",
-        confirmed: bool = False,
-    ) -> str:
-        """Reply to an email only after explicit confirmation of subject, body, and sending."""
-        if not confirmed:
-            return "Please confirm the recipient, subject, and message body before I send the reply."
+    async def read_spam_emails(self, context: RunContext, max_results: int = 5, query: str = "") -> str:
+        """Read recent Gmail messages in the Spam folder or search Spam."""
         return await _post_tool(
-            "/tools/reply_email",
-            {"to": to, "subject": subject, "body": body, "thread_id": thread_id or None, "confirmed": True},
+            "/tools/read_spam_emails",
+            {"max_results": max_results, "query": query, "label": "SPAM"},
         )
 
     @function_tool
-    async def empty_trash(self, context: RunContext, confirmed: bool = False) -> str:
-        """Empty the Trash folder only after explicit confirmation."""
-        if not confirmed:
-            return "Please confirm that you want me to permanently empty the trash."
-        return await _post_tool("/tools/empty_trash", {"confirmed": True})
+    async def send_email(self, context: RunContext, to: str, subject: str, body: str) -> str:
+        """Send an email via Gmail. Only call after reading back to, subject, and body and receiving explicit caller confirmation."""
+        return await _post_tool("/tools/send_email", {"to": to, "subject": subject, "body": body})
 
     @function_tool
-    async def empty_spam(self, context: RunContext, confirmed: bool = False) -> str:
-        """Empty the Spam folder only after explicit confirmation."""
-        if not confirmed:
-            return "Please confirm that you want me to permanently empty the spam folder."
-        return await _post_tool("/tools/empty_spam", {"confirmed": True})
+    async def trash_emails(
+        self,
+        context: RunContext,
+        message_ids: list[str] | None = None,
+        query: str = "",
+        max_results: int = 10,
+    ) -> str:
+        """Move Gmail messages to Trash by message IDs or search query."""
+        payload = {
+            "message_ids": message_ids or [],
+            "query": query,
+            "max_results": max_results,
+        }
+        return await _post_tool("/tools/trash_emails", payload)
 
     @function_tool
     async def send_sms(self, context: RunContext, phone: str, message: str) -> str:
-        """Check text messaging status."""
+        """Send a text message."""
         return await _post_tool("/tools/send_sms", {"phone": phone, "message": message})
 
 
 server = AgentServer()
 
 
-def _find_sip_participant_identity(room: rtc.Room) -> Optional[str]:
+def _is_room_connected(room: rtc.Room) -> bool:
+    conn_state = getattr(room, "connection_state", None)
+    if conn_state is not None and str(conn_state).lower().endswith("disconnected"):
+        return False
+    return True
+
+
+def _has_sip_participant(room: rtc.Room) -> str | None:
     for participant in room.remote_participants.values():
         if participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_SIP:
-            return participant.identity
-    for participant in room.remote_participants.values():
-        if participant.identity:
             return participant.identity
     return None
 
 
-def _install_caller_audio_lock(room: rtc.Room, lock_state: dict) -> callable:
-    """Suppress/mute incoming remote audio tracks while the 27-second lockout is active."""
-    def _apply_track_lock(publication: rtc.RemoteTrackPublication) -> None:
-        try:
-            if publication.kind == rtc.TrackKind.KIND_AUDIO and hasattr(publication, "set_enabled"):
-                publication.set_enabled(not lock_state["active"])
-        except Exception as exc:
-            logger.debug("Audio track lock toggle skipped: %s", exc)
-
-    def _on_track_published(
-        publication: rtc.RemoteTrackPublication,
-        participant: rtc.RemoteParticipant,
-    ) -> None:
-        if lock_state["active"]:
-            _apply_track_lock(publication)
-
-    def _on_track_subscribed(
-        track: rtc.Track,
-        publication: rtc.RemoteTrackPublication,
-        participant: rtc.RemoteParticipant,
-    ) -> None:
-        if lock_state["active"]:
-            _apply_track_lock(publication)
-
+def _set_remote_audio_enabled(room: rtc.Room, enabled: bool) -> None:
+    """Best-effort mute/unmute of remote SIP audio tracks during the silent gate."""
     for participant in room.remote_participants.values():
+        if participant.kind != rtc.ParticipantKind.PARTICIPANT_KIND_SIP:
+            continue
         for pub in participant.track_publications.values():
-            _apply_track_lock(pub)
-
-    room.on("track_published", _on_track_published)
-    room.on("track_subscribed", _on_track_subscribed)
-
-    def _release() -> None:
-        lock_state["active"] = False
-        for participant in room.remote_participants.values():
-            for pub in participant.track_publications.values():
+            if pub.kind == rtc.TrackKind.KIND_AUDIO:
                 try:
-                    if pub.kind == rtc.TrackKind.KIND_AUDIO and hasattr(pub, "set_enabled"):
-                        pub.set_enabled(True)
+                    pub.set_enabled(enabled)
                 except Exception:
                     pass
-        try:
-            room.off("track_published", _on_track_published)
-            room.off("track_subscribed", _on_track_subscribed)
-        except Exception:
-            pass
-
-    return _release
 
 
-async def _send_dtmf_once_unconditional(ctx: JobContext) -> bool:
-    room = ctx.room
+async def _sleep_interruptible(
+    seconds: float,
+    disconnect_event: asyncio.Event,
+    room: rtc.Room,
+) -> bool:
+    remaining = max(0.0, seconds)
+    if remaining <= 0.0:
+        return _is_room_connected(room) and not disconnect_event.is_set()
+
+    sleep_task = asyncio.create_task(asyncio.sleep(remaining))
+    wait_task = asyncio.create_task(disconnect_event.wait())
+    try:
+        done, pending = await asyncio.wait(
+            {sleep_task, wait_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for task in pending:
+            task.cancel()
+            try:
+                await task
+            except BaseException:
+                pass
+        if wait_task in done or disconnect_event.is_set() or not _is_room_connected(room):
+            return False
+        return True
+    except asyncio.CancelledError:
+        for task in (sleep_task, wait_task):
+            if not task.done():
+                task.cancel()
+                try:
+                    await task
+                except BaseException:
+                    pass
+        raise
+
+
+async def _wait_for_sip_participant(
+    room: rtc.Room,
+    disconnect_event: asyncio.Event,
+    timeout_sec: float = 15.0,
+) -> str | None:
+    existing = _has_sip_participant(room)
+    if existing:
+        return existing
+    if disconnect_event.is_set() or not _is_room_connected(room):
+        return None
+
+    loop = asyncio.get_running_loop()
+    found: asyncio.Future[str] = loop.create_future()
+
+    def _on_participant_connected(participant: rtc.RemoteParticipant) -> None:
+        if participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_SIP and not found.done():
+            found.set_result(participant.identity)
+
+    def _on_disconnected(*_args: object) -> None:
+        disconnect_event.set()
+        if not found.done():
+            found.cancel()
+
+    room.on("participant_connected", _on_participant_connected)
+    room.on("disconnected", _on_disconnected)
+    try:
+        return await asyncio.wait_for(found, timeout=max(0.0, timeout_sec))
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+        return _has_sip_participant(room) if not disconnect_event.is_set() else None
+    finally:
+        room.off("participant_connected", _on_participant_connected)
+        room.off("disconnected", _on_disconnected)
+
+
+async def _dispatch_dtmf_once(room: rtc.Room, sip_identity: Optional[str]) -> bool:
     lk_url = os.getenv("LIVEKIT_URL", "").strip()
     lk_key = os.getenv("LIVEKIT_API_KEY", "").strip()
     lk_secret = os.getenv("LIVEKIT_API_SECRET", "").strip()
-    if not (lk_url and lk_key and lk_secret and room.name):
-        logger.warning("Missing LiveKit credentials or room name; skipping DTMF send but keeping 27s lock.")
-        return False
-
-    target_identity = _find_sip_participant_identity(room)
-    try:
+    if lk_url and lk_key and lk_secret and room.name and sip_identity:
         async with api.LiveKitAPI(lk_url, lk_key, lk_secret) as lkapi:
             sip_service = lkapi.sip
-            if target_identity and hasattr(sip_service, "send_dtmf"):
+            if hasattr(sip_service, "send_dtmf"):
                 await sip_service.send_dtmf(
                     api.SendDTMFRequest(
                         room_name=room.name,
-                        participant_identity=target_identity,
+                        participant_identity=sip_identity,
                         digits=DTMF_DIGIT,
                     )
                 )
-                logger.info("Sent DTMF digit '%s' once via sip.send_dtmf to '%s'.", DTMF_DIGIT, target_identity)
+                logger.info("Sent DTMF digit '%s' once via sip.send_dtmf.", DTMF_DIGIT)
                 return True
-    except Exception as exc:
-        logger.warning("sip.send_dtmf failed (continuing to fallback/lock): %s", exc)
 
-    try:
-        if hasattr(room, "local_participant") and hasattr(room.local_participant, "publish_dtmf"):
-            await room.local_participant.publish_dtmf(code=1, digit=DTMF_DIGIT)
-            logger.info("Sent DTMF digit '%s' once via local_participant.publish_dtmf.", DTMF_DIGIT)
-            return True
-    except Exception as exc:
-        logger.warning("local_participant.publish_dtmf failed (continuing lock): %s", exc)
+    if hasattr(room, "local_participant") and hasattr(room.local_participant, "publish_dtmf"):
+        await room.local_participant.publish_dtmf(code=1, digit=DTMF_DIGIT)
+        logger.info("Sent DTMF digit '%s' once via local_participant.publish_dtmf.", DTMF_DIGIT)
+        return True
 
+    logger.warning("No DTMF send method available; continuing unconditional 27s sequence.")
     return False
-
-
-async def _run_locked_27s_sequence(ctx: JobContext) -> None:
-    """Mandatory sequence: 20s caller audio block -> DTMF 1 -> 7s caller audio block."""
-    lock_state = {"active": True}
-    release_audio_lock = _install_caller_audio_lock(ctx.room, lock_state)
-    try:
-        logger.info("Starting mandatory %.1fs pre-DTMF caller audio lockout.", DTMF_DELAY_SEC)
-        await asyncio.sleep(max(0.0, DTMF_DELAY_SEC))
-        await _send_dtmf_once_unconditional(ctx)
-        logger.info("Starting mandatory %.1fs post-DTMF caller audio lockout.", POST_DTMF_PAUSE_SEC)
-        await asyncio.sleep(max(0.0, POST_DTMF_PAUSE_SEC))
-    finally:
-        release_audio_lock()
-        logger.info("27-second caller audio lockout released; Cora greeting starting.")
 
 
 @server.rtc_session(agent_name="voice-assistant")
 async def entrypoint(ctx: JobContext) -> None:
     start_ts = time.monotonic()
+    # Connect immediately so the room answers on the first ring.
     await ctx.connect()
-    sequence_task = asyncio.create_task(_run_locked_27s_sequence(ctx))
+    logger.info("Room connected; starting unconditional 27s silent gate.")
 
-    session = AgentSession(
-        llm=google.realtime.RealtimeModel(voice="Kore"),
-    )
+    room = ctx.room
+    disconnect_event = asyncio.Event()
+
+    def _on_room_disconnected(*_args: object) -> None:
+        disconnect_event.set()
+
+    def _on_participant_disconnected(participant: rtc.RemoteParticipant) -> None:
+        if participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_SIP:
+            disconnect_event.set()
+
+    def _on_track_published(publication: rtc.RemoteTrackPublication, participant: rtc.RemoteParticipant) -> None:
+        if participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_SIP and publication.kind == rtc.TrackKind.KIND_AUDIO:
+            try:
+                publication.set_enabled(False)
+            except Exception:
+                pass
+
+    room.on("disconnected", _on_room_disconnected)
+    room.on("participant_disconnected", _on_participant_disconnected)
+    room.on("track_published", _on_track_published)
+    _set_remote_audio_enabled(room, False)
 
     logged = False
+    session_started = False
+    session: Optional[AgentSession] = None
 
     async def _log_usage() -> None:
         nonlocal logged
@@ -412,26 +456,94 @@ async def entrypoint(ctx: JobContext) -> None:
         _http_client_loop = None
 
     async def _on_shutdown() -> None:
-        if not sequence_task.done():
-            sequence_task.cancel()
-            try:
-                await sequence_task
-            except BaseException:
-                pass
+        disconnect_event.set()
         await _log_usage()
 
     ctx.add_shutdown_callback(_on_shutdown)
 
-    # Hold session start until the unconditional 27s sequence finishes so Cora cannot speak early
     try:
-        await sequence_task
-    except asyncio.CancelledError:
-        return
+        # 1. Quick non-blocking SIP identity check (never skips DTMF or the 27s gate).
+        sip_identity = _has_sip_participant(room)
+        if not sip_identity and not disconnect_event.is_set() and _is_room_connected(room):
+            sip_identity = await _wait_for_sip_participant(room, disconnect_event, timeout_sec=1.5)
+        _set_remote_audio_enabled(room, False)
 
-    await session.start(agent=CoraPhoneAgent(), room=ctx.room)
-    await session.generate_reply(
-        instructions="Greet the caller casually in one short sentence. Never say 'How may I help you today?' or 'How may I assist you today?'."
-    )
+        # 2. Unconditional 20s pre-DTMF wait (capped to TOTAL_STARTUP_BUDGET_SEC).
+        elapsed = time.monotonic() - start_ts
+        dtmf_wait = min(max(0.0, DTMF_DELAY_SEC), max(0.0, TOTAL_STARTUP_BUDGET_SEC - elapsed))
+        if not await _sleep_interruptible(dtmf_wait, disconnect_event, room):
+            logger.info("Caller disconnected during 20s pre-DTMF wait.")
+            return
+
+        # 3. Unconditional DTMF "1" send once (no if dtmf_sent: skip).
+        try:
+            await _dispatch_dtmf_once(room, sip_identity)
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            logger.warning("DTMF send error (continuing unconditional gate): %s", exc)
+
+        # 4. Unconditional 7s post-DTMF pause (never gated on dtmf_sent).
+        elapsed = time.monotonic() - start_ts
+        post_wait = min(max(0.0, POST_DTMF_PAUSE_SEC), max(0.0, TOTAL_STARTUP_BUDGET_SEC - elapsed))
+        if not await _sleep_interruptible(post_wait, disconnect_event, room):
+            logger.info("Caller disconnected during 7s post-DTMF pause.")
+            return
+
+        # 5. Enforce full 27s silent gate from connect before unblocking audio or starting session.
+        elapsed = time.monotonic() - start_ts
+        if elapsed < TOTAL_STARTUP_BUDGET_SEC:
+            if not await _sleep_interruptible(TOTAL_STARTUP_BUDGET_SEC - elapsed, disconnect_event, room):
+                logger.info("Caller disconnected during final 27s hold.")
+                return
+
+        if disconnect_event.is_set() or not _is_room_connected(room):
+            return
+
+        # 6. Unlock remote audio and start AgentSession + Cora greeting.
+        room.off("track_published", _on_track_published)
+        _set_remote_audio_enabled(room, True)
+
+        session = AgentSession(
+            llm=google.realtime.RealtimeModel(voice="Kore"),
+        )
+        await session.start(
+            agent=CoraPhoneAgent(),
+            room=room,
+            room_input_options=RoomInputOptions(close_on_disconnect=False),
+        )
+        session_started = True
+
+        if disconnect_event.is_set() or not _is_room_connected(room):
+            return
+
+        try:
+            await asyncio.wait_for(
+                session.generate_reply(
+                    instructions="Greet the caller casually in one short sentence. Never say 'How may I help you today?' or 'How may I assist you today?'."
+                ),
+                timeout=8.0,
+            )
+        except asyncio.TimeoutError:
+            logger.warning("Initial greeting timed out; continuing live session.")
+        except RuntimeError as exc:
+            logger.info("Skipping greeting because session is no longer running: %s", exc)
+    except asyncio.CancelledError:
+        logger.info("Entrypoint cancelled during startup.")
+    finally:
+        room.off("disconnected", _on_room_disconnected)
+        room.off("participant_disconnected", _on_participant_disconnected)
+        try:
+            room.off("track_published", _on_track_published)
+        except Exception:
+            pass
+        if session_started and session is not None:
+            try:
+                aclose = getattr(session, "aclose", None)
+                if callable(aclose) and (disconnect_event.is_set() or not _is_room_connected(room)):
+                    await aclose()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

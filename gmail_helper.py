@@ -128,3 +128,78 @@ def trash_email_message(message_id: str) -> Dict[str, Any]:
         "id": trashed.get("id", message_id),
         "label_ids": trashed.get("labelIds", []),
     }
+
+
+def read_full_email_message(message_id: str) -> Dict[str, Any]:
+    """Return full Gmail message headers and decoded body text."""
+    service = _get_service()
+    msg = (
+        service.users()
+        .messages()
+        .get(userId="me", id=message_id, format="full")
+        .execute()
+    )
+    payload = msg.get("payload", {})
+    headers = _extract_headers(payload.get("headers", []))
+
+    def _decode_parts(part: Dict[str, Any]) -> str:
+        mime = (part.get("mimeType") or "").lower()
+        body = part.get("body") or {}
+        data = body.get("data")
+        if data and mime in {"text/plain", "text/html"}:
+            return base64.urlsafe_b64decode(data.encode("utf-8")).decode("utf-8", errors="replace")
+        for sub in part.get("parts") or []:
+            txt = _decode_parts(sub)
+            if txt:
+                return txt
+        return ""
+
+    body_text = (_decode_parts(payload) or msg.get("snippet", "")).strip()
+    return {
+        "id": msg.get("id", message_id),
+        "thread_id": msg.get("threadId", ""),
+        "subject": headers.get("subject", "(No Subject)"),
+        "from": headers.get("from", ""),
+        "to": headers.get("to", ""),
+        "date": headers.get("date", ""),
+        "snippet": msg.get("snippet", ""),
+        "body": body_text[:4000],
+    }
+
+
+def _batch_delete_by_label(label_id: str) -> Dict[str, Any]:
+    service = _get_service()
+    deleted_count = 0
+    page_token: Optional[str] = None
+    while True:
+        resp = (
+            service.users()
+            .messages()
+            .list(
+                userId="me",
+                labelIds=[label_id],
+                maxResults=100,
+                pageToken=page_token,
+                includeSpamTrash=True,
+            )
+            .execute()
+        )
+        refs = resp.get("messages") or []
+        ids = [r["id"] for r in refs if r.get("id")]
+        if ids:
+            service.users().messages().batchDelete(userId="me", body={"ids": ids}).execute()
+            deleted_count += len(ids)
+        page_token = resp.get("nextPageToken")
+        if not page_token:
+            break
+    return {"status": "emptied", "label": label_id, "deleted_count": deleted_count}
+
+
+def empty_trash_folder() -> Dict[str, Any]:
+    """Permanently empty Gmail Trash."""
+    return _batch_delete_by_label("TRASH")
+
+
+def empty_spam_folder() -> Dict[str, Any]:
+    """Permanently empty Gmail Spam folder."""
+    return _batch_delete_by_label("SPAM")

@@ -42,6 +42,18 @@ class UsageTracker:
 
     def _init_db(self) -> None:
         with self._connect() as conn:
+            table_exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'monthly_usage'"
+            ).fetchone()
+
+            if table_exists:
+                columns = {
+                    row["name"]
+                    for row in conn.execute("PRAGMA table_info(monthly_usage)").fetchall()
+                }
+                if "month_key" not in columns:
+                    conn.execute("DROP TABLE monthly_usage")
+
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS monthly_usage (

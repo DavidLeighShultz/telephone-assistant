@@ -300,7 +300,7 @@ def _has_sip_participant(room: rtc.Room) -> str | None:
 
 
 def _set_remote_audio_enabled(room: rtc.Room, enabled: bool) -> None:
-    """Mute/unmute remote SIP audio tracks during the silent gate."""
+    """Mute/unmute remote SIP audio tracks during the full 27s silent gate."""
     for participant in room.remote_participants.values():
         if participant.kind != rtc.ParticipantKind.PARTICIPANT_KIND_SIP:
             continue
@@ -372,7 +372,7 @@ async def _dispatch_dtmf_once(room: rtc.Room, sip_identity: Optional[str]) -> No
         logger.info("Sent DTMF digit '%s' once via local_participant.publish_dtmf.", DTMF_DIGIT)
         return
 
-    logger.warning("No DTMF send method available; continuing unconditional 27s sequence.")
+    logger.warning("No DTMF send method available; continuing 27s sequence.")
 
 
 @server.rtc_session(agent_name="voice-assistant")
@@ -380,10 +380,11 @@ async def entrypoint(ctx: JobContext) -> None:
     start_ts = time.monotonic()
     # Connect immediately on first ring.
     await ctx.connect()
-    logger.info("Room connected; starting unconditional 27s silent gate.")
+    logger.info("Room connected; locking caller audio for full 27s gate.")
 
     room = ctx.room
     disconnect_event = asyncio.Event()
+    gate_complete = False
 
     def _on_room_disconnected(*_args: object) -> None:
         disconnect_event.set()
@@ -393,7 +394,7 @@ async def entrypoint(ctx: JobContext) -> None:
             disconnect_event.set()
 
     def _on_track_published(publication: rtc.RemoteTrackPublication, participant: rtc.RemoteParticipant) -> None:
-        if participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_SIP and publication.kind == rtc.TrackKind.KIND_AUDIO:
+        if not gate_complete and participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_SIP and publication.kind == rtc.TrackKind.KIND_AUDIO:
             try:
                 publication.set_enabled(False)
             except Exception:
@@ -428,26 +429,26 @@ async def entrypoint(ctx: JobContext) -> None:
     ctx.add_shutdown_callback(_on_shutdown)
 
     try:
-        # 1. Unconditional 20s wait before sending DTMF "1".
+        # 1. 20s pre-DTMF wait with caller audio locked out.
         if not await _sleep_interruptible(DTMF_DELAY_SEC, disconnect_event, room):
             logger.info("Caller disconnected during 20s pre-DTMF wait.")
             return
 
-        # 2. Re-check SIP participant right before sending DTMF "1" once (no if dtmf_sent: skip).
+        # 2. Send DTMF "1" once while caller audio remains locked out.
         sip_identity = _has_sip_participant(room)
         try:
             await _dispatch_dtmf_once(room, sip_identity)
         except asyncio.CancelledError:
             return
         except Exception as exc:
-            logger.warning("DTMF send error (continuing unconditional gate): %s", exc)
+            logger.warning("DTMF send error (continuing 27s gate): %s", exc)
 
-        # 3. Unconditional 7s pause for Securus recording.
+        # 3. 7s post-DTMF pause with caller audio still locked out.
         if not await _sleep_interruptible(POST_DTMF_PAUSE_SEC, disconnect_event, room):
             logger.info("Caller disconnected during 7s post-DTMF pause.")
             return
 
-        # 4. Enforce full 27s gate from connect before starting AgentSession or greeting.
+        # 4. Enforce full 27s gate from connect before unlocking audio or starting session.
         elapsed = time.monotonic() - start_ts
         if elapsed < TOTAL_STARTUP_BUDGET_SEC:
             if not await _sleep_interruptible(TOTAL_STARTUP_BUDGET_SEC - elapsed, disconnect_event, room):
@@ -457,7 +458,8 @@ async def entrypoint(ctx: JobContext) -> None:
         if disconnect_event.is_set() or not _is_room_connected(room):
             return
 
-        # 5. Unlock audio, start AgentSession, and trigger Cora greeting only after SIP is verified.
+        # 5. Full 27s gate complete: unlock caller audio, start AgentSession, and trigger Cora greeting.
+        gate_complete = True
         room.off("track_published", _on_track_published)
         _set_remote_audio_enabled(room, True)
 

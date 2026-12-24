@@ -65,17 +65,19 @@ Current California time: {now_la}. Always use America/Los_Angeles time unless th
 
 Identity & loop rules:
 - Your name is Cora. If asked who you are or what your name is, say your name is Cora.
-- Make at most one tool call per question. If a tool returns no data, times out, or says it couldn't find the answer, immediately tell the caller in one short sentence and stop—never keep retrying silently.
+- For general web lookups, up to 1 retry (2 attempts total) is allowed if the first attempt fails or times out; do not speak any pre-lookup filler phrase before calling web_lookup. If a tool returns no data, times out, or says it couldn't find the answer, immediately tell the caller in one short sentence and stop—never keep retrying silently.
+- Phone audio clarity: If speech is cut off, garbled, or ambiguous, ask one short clarification question instead of guessing.
 
 Email safety rules (STRICT):
 - Never send or reply to an email automatically.
-- Before calling send_email, you MUST read back the recipient email address ("to"), the subject, and the exact body to the caller and wait for their explicit "yes" confirmation.
-- If the caller asks to reply to an email, NEVER draft or send the reply until the caller explicitly dictates what they want to say, and then still read back the recipient address, subject, and body for explicit "yes" confirmation before calling send_email.
+- Before calling send_email, you MUST spell out the recipient email address ("to") letter by letter, read back the subject and the exact body to the caller, and wait for an explicit "yes" or "send it" confirmation.
+- If the caller asks to reply to an email, NEVER draft or send the reply until the caller explicitly dictates what they want to say, and then still spell out the recipient address letter by letter, read back the subject and exact body, and wait for an explicit "yes" or "send it" before calling send_email.
 
 Style rules:
 - Talk casual and direct, like a real person on the phone.
 - Never say "How may I help you today?" or "How may I assist you today?".
 - Never say the words "web search" or mention internal tools, APIs, servers, or endpoints.
+- Never generate extra keypad/DTMF tones during calls.
 - Keep answers short and easy to hear on a phone line.
 - For live prices like Bitcoin, gold, or stocks (including day high and low), always call get_quote first.
 - For weather, temperature, wind speed/direction, gusts, or precipitation, always call get_weather.
@@ -107,7 +109,17 @@ def _format_tool_payload(data: object, max_chars: int) -> str:
     return text
 
 
-async def _post_tool(path: str, payload: dict) -> str:
+_active_call_disconnected: Optional[asyncio.Event] = None
+_web_search_inflight: dict[str, asyncio.Task[str]] = {}
+
+
+def _is_call_stale() -> bool:
+    return _active_call_disconnected is not None and _active_call_disconnected.is_set()
+
+
+async def _post_tool(path: str, payload: dict, max_retries: int = 0) -> str:
+    if path != "/tools/log_call" and _is_call_stale():
+        return ""
     if not TOOL_SERVER_URL:
         return "Live lookup isn't set up right now."
     url = f"{TOOL_SERVER_URL}{path}"
@@ -115,33 +127,45 @@ async def _post_tool(path: str, payload: dict) -> str:
     if TOOL_API_KEY:
         headers["x-api-key"] = TOOL_API_KEY
     effective_timeout = min(TOOL_TIMEOUT_SEC, 4.0) if path != "/tools/log_call" else min(TOOL_TIMEOUT_SEC, 3.0)
-    try:
-        req_start = time.monotonic()
-        client = _get_http_client()
-        resp = await asyncio.wait_for(
-            client.post(url, json=payload, headers=headers),
-            timeout=effective_timeout,
-        )
-        elapsed_ms = (time.monotonic() - req_start) * 1000.0
-        if elapsed_ms > 1500.0:
-            logger.warning("Slow tool call %s took %.1f ms", path, elapsed_ms)
-        resp.raise_for_status()
-        raw_text = resp.text or ""
-        if not raw_text:
-            return "No info returned."
-        data = json.loads(raw_text)
-        formatted = _format_tool_payload(data, MAX_TOOL_RESULT_CHARS)
-        return formatted or "No info returned."
-    except (asyncio.TimeoutError, httpx.TimeoutException) as exc:
-        logger.warning("Tool call to %s timed out: %s", path, exc)
-        return "That lookup took too long. Ask me again in a moment."
-    except httpx.HTTPStatusError as exc:
-        status_code = exc.response.status_code if exc.response is not None else "unknown"
-        logger.warning("Tool call to %s returned HTTP %s: %s", path, status_code, exc)
-        return "I hit a snag pulling that right now."
-    except Exception as exc:
-        logger.warning("Tool call to %s failed: %s", path, exc)
-        return "I hit a snag pulling that right now."
+    attempts = 1 + max(0, max_retries)
+    last_failure_msg = "I couldn't pull that up right now."
+
+    for attempt in range(1, attempts + 1):
+        if path != "/tools/log_call" and _is_call_stale():
+            return ""
+        try:
+            req_start = time.monotonic()
+            client = _get_http_client()
+            resp = await asyncio.wait_for(
+                client.post(url, json=payload, headers=headers),
+                timeout=effective_timeout,
+            )
+            elapsed_ms = (time.monotonic() - req_start) * 1000.0
+            if elapsed_ms > 1500.0:
+                logger.warning("Slow tool call %s took %.1f ms", path, elapsed_ms)
+            resp.raise_for_status()
+            if path != "/tools/log_call" and _is_call_stale():
+                return ""
+            raw_text = resp.text or ""
+            if not raw_text:
+                return "No info came back for that."
+            data = json.loads(raw_text)
+            formatted = _format_tool_payload(data, MAX_TOOL_RESULT_CHARS)
+            return formatted or "No info came back for that."
+        except (asyncio.TimeoutError, httpx.TimeoutException) as exc:
+            logger.warning("Tool call to %s timed out (attempt %d/%d): %s", path, attempt, attempts, exc)
+            last_failure_msg = "That lookup timed out."
+        except httpx.HTTPStatusError as exc:
+            status_code = exc.response.status_code if exc.response is not None else "unknown"
+            logger.warning("Tool call to %s returned HTTP %s (attempt %d/%d): %s", path, status_code, attempt, attempts, exc)
+            last_failure_msg = "I couldn't pull that up right now."
+        except Exception as exc:
+            logger.warning("Tool call to %s failed (attempt %d/%d): %s", path, attempt, attempts, exc)
+            last_failure_msg = "I couldn't pull that up right now."
+
+    if path != "/tools/log_call" and _is_call_stale():
+        return ""
+    return last_failure_msg
 
 
 class CoraPhoneAgent(Agent):
@@ -174,7 +198,22 @@ class CoraPhoneAgent(Agent):
     @function_tool
     async def web_lookup(self, context: RunContext, query: str) -> str:
         """Look up current facts, answers, or general info."""
-        return await _post_tool("/tools/web_search", {"query": query})
+        if _is_call_stale():
+            return ""
+        key = " ".join(query.strip().lower().split())
+        existing = _web_search_inflight.get(key)
+        if existing is not None and not existing.done():
+            result = await asyncio.shield(existing)
+            return "" if _is_call_stale() else result
+
+        task = asyncio.create_task(_post_tool("/tools/web_search", {"query": query}, max_retries=1))
+        _web_search_inflight[key] = task
+        try:
+            result = await task
+            return "" if _is_call_stale() else result
+        finally:
+            if _web_search_inflight.get(key) is task:
+                _web_search_inflight.pop(key, None)
 
     @function_tool
     async def get_news(self, context: RunContext, query: str = "", category: str = "") -> str:
@@ -419,8 +458,10 @@ async def entrypoint(ctx: JobContext) -> None:
     await ctx.connect()
     logger.info("Room connected; starting session and locking audio for full 27s gate.")
 
+    global _active_call_disconnected
     room = ctx.room
     disconnect_event = asyncio.Event()
+    _active_call_disconnected = disconnect_event
     gate_complete = False
 
     def _on_room_disconnected(*_args: object) -> None:
@@ -448,6 +489,8 @@ async def entrypoint(ctx: JobContext) -> None:
     _set_remote_audio_enabled(room, False)
 
     logged = False
+    teardown_done = False
+    teardown_lock = asyncio.Lock()
     session_started = False
     session: Optional[AgentSession] = None
     mute_task: Optional[asyncio.Task] = None
@@ -459,15 +502,39 @@ async def entrypoint(ctx: JobContext) -> None:
         logged = True
         elapsed_min = max(0.0, (time.monotonic() - start_ts) / 60.0)
         await _post_tool("/tools/log_call", {"minutes": round(elapsed_min, 4)})
-        global _http_client, _http_client_loop
-        if _http_client is not None and not _http_client.is_closed:
-            await _http_client.aclose()
-        _http_client = None
-        _http_client_loop = None
+
+    async def _guarded_teardown(close_session: bool = False) -> None:
+        nonlocal teardown_done
+        async with teardown_lock:
+            if teardown_done:
+                return
+            teardown_done = True
+            disconnect_event.set()
+            for inflight_task in list(_web_search_inflight.values()):
+                if not inflight_task.done():
+                    inflight_task.cancel()
+            _web_search_inflight.clear()
+            await _log_usage()
+            global _http_client, _http_client_loop, _active_call_disconnected
+            if _http_client is not None and not _http_client.is_closed:
+                try:
+                    await _http_client.aclose()
+                except Exception:
+                    pass
+            _http_client = None
+            _http_client_loop = None
+            if _active_call_disconnected is disconnect_event:
+                _active_call_disconnected = None
+            if close_session and session_started and session is not None:
+                aclose = getattr(session, "aclose", None)
+                if callable(aclose):
+                    try:
+                        await aclose()
+                    except Exception:
+                        pass
 
     async def _on_shutdown() -> None:
-        disconnect_event.set()
-        await _log_usage()
+        await _guarded_teardown(close_session=False)
 
     ctx.add_shutdown_callback(_on_shutdown)
 
@@ -560,13 +627,8 @@ async def entrypoint(ctx: JobContext) -> None:
             room.off("track_published", _on_track_published)
         except Exception:
             pass
-        if session_started and session is not None:
-            try:
-                aclose = getattr(session, "aclose", None)
-                if callable(aclose) and (disconnect_event.is_set() or not _is_room_connected(room)):
-                    await aclose()
-            except Exception:
-                pass
+        should_close_session = disconnect_event.is_set() or not _is_room_connected(room)
+        await _guarded_teardown(close_session=should_close_session)
 
 
 if __name__ == "__main__":

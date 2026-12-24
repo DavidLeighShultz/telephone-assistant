@@ -310,6 +310,11 @@ def _set_remote_audio_enabled(room: rtc.Room, enabled: bool) -> None:
                     pub.set_enabled(enabled)
                 except Exception:
                     pass
+                try:
+                    if hasattr(pub, "set_subscribed"):
+                        pub.set_subscribed(enabled)
+                except Exception:
+                    pass
 
 
 async def _sleep_interruptible(
@@ -350,22 +355,34 @@ async def _sleep_interruptible(
 
 async def _dispatch_dtmf_once(room: rtc.Room, sip_identity: Optional[str]) -> None:
     resolved_identity = sip_identity or _has_sip_participant(room)
-    lk_url = os.getenv("LIVEKIT_URL", "").strip()
+    lk_url = (os.getenv("LIVEKIT_URL") or os.getenv("LIVEKIT_WS_URL") or "").strip()
     lk_key = os.getenv("LIVEKIT_API_KEY", "").strip()
     lk_secret = os.getenv("LIVEKIT_API_SECRET", "").strip()
     if lk_url and lk_key and lk_secret and room.name and resolved_identity:
-        async with api.LiveKitAPI(lk_url, lk_key, lk_secret) as lkapi:
-            sip_service = lkapi.sip
-            if hasattr(sip_service, "send_dtmf"):
-                await sip_service.send_dtmf(
-                    api.SendDTMFRequest(
-                        room_name=room.name,
-                        participant_identity=resolved_identity,
-                        digits=DTMF_DIGIT,
+        try:
+            async with api.LiveKitAPI(lk_url, lk_key, lk_secret) as lkapi:
+                sip_service = lkapi.sip
+                if hasattr(sip_service, "send_dtmf"):
+                    await sip_service.send_dtmf(
+                        api.SendDTMFRequest(
+                            room_name=room.name,
+                            participant_identity=resolved_identity,
+                            digits=DTMF_DIGIT,
+                        )
                     )
-                )
-                logger.info("Sent DTMF digit '%s' once via sip.send_dtmf to %s.", DTMF_DIGIT, resolved_identity)
-                return
+                    logger.info("Sent DTMF digit '%s' once via sip.send_dtmf to %s.", DTMF_DIGIT, resolved_identity)
+                    return
+        except Exception as exc:
+            logger.warning("sip.send_dtmf failed (%s); falling back to publish_dtmf.", exc)
+    else:
+        logger.info(
+            "DTMF SIP API check: url=%s key=%s secret=%s room=%s identity=%s",
+            bool(lk_url),
+            bool(lk_key),
+            bool(lk_secret),
+            bool(room.name),
+            bool(resolved_identity),
+        )
 
     if hasattr(room, "local_participant") and hasattr(room.local_participant, "publish_dtmf"):
         await room.local_participant.publish_dtmf(code=1, digit=DTMF_DIGIT)
@@ -476,6 +493,10 @@ async def entrypoint(ctx: JobContext) -> None:
         if disconnect_event.is_set() or not _is_room_connected(room):
             return
 
+        remaining_gate = TOTAL_STARTUP_BUDGET_SEC - (time.monotonic() - start_ts)
+        if remaining_gate > 0.0:
+            if not await _sleep_interruptible(remaining_gate, disconnect_event, room):
+                return
         try:
             await asyncio.wait_for(
                 session.generate_reply(

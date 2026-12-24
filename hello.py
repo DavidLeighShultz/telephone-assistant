@@ -392,12 +392,32 @@ async def _dispatch_dtmf_once(room: rtc.Room, sip_identity: Optional[str]) -> No
     logger.warning("No DTMF send method available; continuing 27s sequence.")
 
 
+def _set_local_audio_muted(room: rtc.Room, muted: bool) -> None:
+    """Mute/unmute assistant output audio publications during the 27s gate."""
+    local_participant = getattr(room, "local_participant", None)
+    if local_participant is None:
+        return
+    pubs = getattr(local_participant, "track_publications", None) or {}
+    for pub in pubs.values():
+        if getattr(pub, "kind", None) == rtc.TrackKind.KIND_AUDIO:
+            track = getattr(pub, "track", None)
+            if track is not None and hasattr(track, "muted"):
+                try:
+                    track.muted = muted
+                except Exception:
+                    pass
+            try:
+                pub.set_enabled(not muted)
+            except Exception:
+                pass
+
+
 @server.rtc_session(agent_name="voice-assistant")
 async def entrypoint(ctx: JobContext) -> None:
     start_ts = time.monotonic()
     # Connect immediately on first ring.
     await ctx.connect()
-    logger.info("Room connected; locking caller audio for full 27s gate.")
+    logger.info("Room connected; starting session and locking audio for full 27s gate.")
 
     room = ctx.room
     disconnect_event = asyncio.Event()
@@ -416,6 +436,11 @@ async def entrypoint(ctx: JobContext) -> None:
                 publication.set_enabled(False)
             except Exception:
                 pass
+            try:
+                if hasattr(publication, "set_subscribed"):
+                    publication.set_subscribed(False)
+            except Exception:
+                pass
 
     room.on("disconnected", _on_room_disconnected)
     room.on("participant_disconnected", _on_participant_disconnected)
@@ -425,6 +450,7 @@ async def entrypoint(ctx: JobContext) -> None:
     logged = False
     session_started = False
     session: Optional[AgentSession] = None
+    mute_task: Optional[asyncio.Task] = None
 
     async def _log_usage() -> None:
         nonlocal logged
@@ -445,41 +471,15 @@ async def entrypoint(ctx: JobContext) -> None:
 
     ctx.add_shutdown_callback(_on_shutdown)
 
+    async def _enforce_gate_audio_lock() -> None:
+        while not gate_complete and not disconnect_event.is_set() and _is_room_connected(room):
+            _set_remote_audio_enabled(room, False)
+            _set_local_audio_muted(room, True)
+            await asyncio.sleep(0.25)
+
     try:
-        # 1. 20s pre-DTMF wait with caller audio locked out.
-        if not await _sleep_interruptible(DTMF_DELAY_SEC, disconnect_event, room):
-            logger.info("Caller disconnected during 20s pre-DTMF wait.")
-            return
-
-        # 2. Send DTMF "1" once while caller audio remains locked out.
-        sip_identity = _has_sip_participant(room)
-        try:
-            await _dispatch_dtmf_once(room, sip_identity)
-        except asyncio.CancelledError:
-            return
-        except Exception as exc:
-            logger.warning("DTMF send error (continuing 27s gate): %s", exc)
-
-        # 3. 7s post-DTMF pause with caller audio still locked out.
-        if not await _sleep_interruptible(POST_DTMF_PAUSE_SEC, disconnect_event, room):
-            logger.info("Caller disconnected during 7s post-DTMF pause.")
-            return
-
-        # 4. Enforce full 27s gate from connect before unlocking audio or starting session.
-        elapsed = time.monotonic() - start_ts
-        if elapsed < TOTAL_STARTUP_BUDGET_SEC:
-            if not await _sleep_interruptible(TOTAL_STARTUP_BUDGET_SEC - elapsed, disconnect_event, room):
-                logger.info("Caller disconnected during final 27s hold.")
-                return
-
-        if disconnect_event.is_set() or not _is_room_connected(room):
-            return
-
-        # 5. Full 27s gate complete: unlock caller audio, start AgentSession, and trigger Cora greeting.
-        gate_complete = True
-        room.off("track_published", _on_track_published)
-        _set_remote_audio_enabled(room, True)
-
+        # Start AgentSession immediately so room/audio/realtime linking happens upfront,
+        # while keeping both caller and assistant audio locked out for the full 27s gate.
         session = AgentSession(
             llm=google.realtime.RealtimeModel(voice="Kore"),
         )
@@ -489,14 +489,51 @@ async def entrypoint(ctx: JobContext) -> None:
             room_input_options=RoomInputOptions(close_on_disconnect=False),
         )
         session_started = True
+        _set_remote_audio_enabled(room, False)
+        _set_local_audio_muted(room, True)
+        mute_task = asyncio.create_task(_enforce_gate_audio_lock())
+
+        # 1. 20s pre-DTMF wait with audio locked out.
+        if not await _sleep_interruptible(DTMF_DELAY_SEC, disconnect_event, room):
+            logger.info("Caller disconnected during 20s pre-DTMF wait.")
+            return
+
+        # 2. Send DTMF "1" once while audio remains locked out.
+        sip_identity = _has_sip_participant(room)
+        try:
+            await _dispatch_dtmf_once(room, sip_identity)
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            logger.warning("DTMF send error (continuing 27s gate): %s", exc)
+
+        # 3. 7s post-DTMF pause with audio still locked out.
+        if not await _sleep_interruptible(POST_DTMF_PAUSE_SEC, disconnect_event, room):
+            logger.info("Caller disconnected during 7s post-DTMF pause.")
+            return
+
+        # 4. Enforce full 27s gate from connect before unlocking audio or greeting.
+        elapsed = time.monotonic() - start_ts
+        if elapsed < TOTAL_STARTUP_BUDGET_SEC:
+            if not await _sleep_interruptible(TOTAL_STARTUP_BUDGET_SEC - elapsed, disconnect_event, room):
+                logger.info("Caller disconnected during final 27s hold.")
+                return
 
         if disconnect_event.is_set() or not _is_room_connected(room):
             return
 
-        remaining_gate = TOTAL_STARTUP_BUDGET_SEC - (time.monotonic() - start_ts)
-        if remaining_gate > 0.0:
-            if not await _sleep_interruptible(remaining_gate, disconnect_event, room):
-                return
+        # 5. Full 27s gate complete: unlock caller & assistant audio, then trigger Cora greeting.
+        gate_complete = True
+        if mute_task is not None and not mute_task.done():
+            mute_task.cancel()
+            try:
+                await mute_task
+            except BaseException:
+                pass
+        room.off("track_published", _on_track_published)
+        _set_remote_audio_enabled(room, True)
+        _set_local_audio_muted(room, False)
+
         try:
             await asyncio.wait_for(
                 session.generate_reply(
@@ -511,6 +548,12 @@ async def entrypoint(ctx: JobContext) -> None:
     except asyncio.CancelledError:
         logger.info("Entrypoint cancelled during startup.")
     finally:
+        if mute_task is not None and not mute_task.done():
+            mute_task.cancel()
+            try:
+                await mute_task
+            except BaseException:
+                pass
         room.off("disconnected", _on_room_disconnected)
         room.off("participant_disconnected", _on_participant_disconnected)
         try:

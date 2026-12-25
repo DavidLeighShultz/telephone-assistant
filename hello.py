@@ -30,13 +30,14 @@ logger.setLevel(logging.INFO)
 TOOL_SERVER_URL = os.getenv("TOOL_SERVER_URL", "").rstrip("/")
 TOOL_API_KEY = os.getenv("TOOL_API_KEY", "").strip()
 
-DTMF_DELAY_SEC = float(os.getenv("DTMF_DELAY_SEC", "20.0"))
+DTMF_DELAY_SEC = 20.0
 DTMF_DIGIT = (os.getenv("DTMF_DIGIT", "1").strip()[:1] or "1")
-POST_DTMF_PAUSE_SEC = float(os.getenv("POST_DTMF_PAUSE_SEC", "7.0"))
-TOTAL_STARTUP_BUDGET_SEC = float(os.getenv("TOTAL_STARTUP_BUDGET_SEC", "27.0"))
+POST_DTMF_PAUSE_SEC = 12.0
+TOTAL_STARTUP_BUDGET_SEC = 32.0
 TOOL_TIMEOUT_SEC = float(os.getenv("TOOL_TIMEOUT_SEC", "4.5"))
 MAX_TOOL_RESULT_CHARS = int(os.getenv("MAX_TOOL_RESULT_CHARS", "1200"))
 LA_TZ = ZoneInfo("America/Los_Angeles")
+GEMINI_LIVE_MODEL = os.getenv("GEMINI_LIVE_MODEL", "gemini-2.5-flash-native-audio-preview-12-2025")
 
 _http_client: Optional[httpx.AsyncClient] = None
 _http_client_loop: Optional[asyncio.AbstractEventLoop] = None
@@ -71,6 +72,7 @@ Identity & loop rules:
 Email safety rules (STRICT):
 - Never send or reply to an email automatically.
 - Before calling send_email, you MUST spell out the recipient email address ("to") letter by letter, read back the subject and the exact body to the caller, and wait for an explicit "yes" or "send it" confirmation.
+- When reading back an email address containing digits (for example, "1000"), spell each digit individually ("one-zero-zero-zero") in addition to spelling letters clearly.
 - If the caller asks to reply to an email, NEVER draft or send the reply until the caller explicitly dictates what they want to say, and then still spell out the recipient address letter by letter, read back the subject and exact body, and wait for an explicit "yes" or "send it" before calling send_email.
 
 Style rules:
@@ -339,7 +341,7 @@ def _has_sip_participant(room: rtc.Room) -> str | None:
 
 
 def _set_remote_audio_enabled(room: rtc.Room, enabled: bool) -> None:
-    """Mute/unmute remote SIP audio tracks during the full 27s silent gate."""
+    """Mute/unmute remote SIP audio tracks during the full 32s silent gate."""
     for participant in room.remote_participants.values():
         if participant.kind != rtc.ParticipantKind.PARTICIPANT_KIND_SIP:
             continue
@@ -428,11 +430,11 @@ async def _dispatch_dtmf_once(room: rtc.Room, sip_identity: Optional[str]) -> No
         logger.info("Sent DTMF digit '%s' once via local_participant.publish_dtmf.", DTMF_DIGIT)
         return
 
-    logger.warning("No DTMF send method available; continuing 27s sequence.")
+    logger.warning("No DTMF send method available; continuing 32s sequence.")
 
 
 def _set_local_audio_muted(room: rtc.Room, muted: bool) -> None:
-    """Mute/unmute assistant output audio publications during the 27s gate."""
+    """Mute/unmute assistant output audio publications during the 32s gate."""
     local_participant = getattr(room, "local_participant", None)
     if local_participant is None:
         return
@@ -456,7 +458,7 @@ async def entrypoint(ctx: JobContext) -> None:
     start_ts = time.monotonic()
     # Connect immediately on first ring.
     await ctx.connect()
-    logger.info("Room connected; starting session and locking audio for full 27s gate.")
+    logger.info("Room connected; starting session and locking audio for full 32s gate.")
 
     global _active_call_disconnected
     room = ctx.room
@@ -546,9 +548,9 @@ async def entrypoint(ctx: JobContext) -> None:
 
     try:
         # Start AgentSession immediately so room/audio/realtime linking happens upfront,
-        # while keeping both caller and assistant audio locked out for the full 27s gate.
+        # while keeping both caller and assistant audio locked out for the full 32s gate.
         session = AgentSession(
-            llm=google.realtime.RealtimeModel(voice="Kore"),
+            llm=google.realtime.RealtimeModel(model=GEMINI_LIVE_MODEL, voice="Kore"),
         )
         await session.start(
             agent=CoraPhoneAgent(),
@@ -572,24 +574,24 @@ async def entrypoint(ctx: JobContext) -> None:
         except asyncio.CancelledError:
             return
         except Exception as exc:
-            logger.warning("DTMF send error (continuing 27s gate): %s", exc)
+            logger.warning("DTMF send error (continuing 32s gate): %s", exc)
 
-        # 3. 7s post-DTMF pause with audio still locked out.
+        # 3. 12s post-DTMF pause with audio still locked out.
         if not await _sleep_interruptible(POST_DTMF_PAUSE_SEC, disconnect_event, room):
-            logger.info("Caller disconnected during 7s post-DTMF pause.")
+            logger.info("Caller disconnected during 12s post-DTMF pause.")
             return
 
-        # 4. Enforce full 27s gate from connect before unlocking audio or greeting.
+        # 4. Enforce full 32s gate from connect before unlocking audio or greeting.
         elapsed = time.monotonic() - start_ts
         if elapsed < TOTAL_STARTUP_BUDGET_SEC:
             if not await _sleep_interruptible(TOTAL_STARTUP_BUDGET_SEC - elapsed, disconnect_event, room):
-                logger.info("Caller disconnected during final 27s hold.")
+                logger.info("Caller disconnected during final 32s hold.")
                 return
 
         if disconnect_event.is_set() or not _is_room_connected(room):
             return
 
-        # 5. Full 27s gate complete: unlock caller & assistant audio, then trigger Cora greeting.
+        # 5. Full 32s gate complete: unlock caller & assistant audio, then trigger Cora greeting.
         gate_complete = True
         if mute_task is not None and not mute_task.done():
             mute_task.cancel()

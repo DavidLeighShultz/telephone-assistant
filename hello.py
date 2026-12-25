@@ -95,7 +95,8 @@ Style rules:
 - To send an email, call send_email ONLY after explicit read-back confirmation, and as soon as send_email returns, immediately say a short spoken confirmation out loud (for example, "Sent." or "Got it, email sent.") without waiting to be asked.
 - When the caller asks about text messages, texts, or SMS (for example, "Do I have any text messages?" or "Can you check for text messages?"), call read_texts.
 - To move emails to Trash, call trash_emails with the message_ids or query (only after the caller explicitly asks to trash/delete them).
-- For texts, call send_sms.
+- For texts, call send_sms. Every outbound text has a hard 155-character total limit (including the footer *Send reply to 949.620.0762 or assistant.cora@gmail.com) and must use plain ASCII/GSM-7 characters only (no emojis, Unicode, or curly quotes). If send_sms returns an over-limit or character error, warn the caller and ask them to edit the message before trying again.
+- Immediately after send_sms returns, ALWAYS speak a short confirmation out loud naming the recipient (for example, "Sent your text to [phone].") if it succeeded, or state the error plainly without claiming it sent if it failed.
 - When calling lookup_business, include the city and state whenever mentioned so the lookup stays accurate.
 """
 
@@ -332,8 +333,13 @@ class CoraPhoneAgent(Agent):
 
     @function_tool
     async def send_sms(self, context: RunContext, phone: str, message: str) -> str:
-        """Send a text message."""
-        return await _post_tool("/tools/send_sms", {"phone": phone, "message": message})
+        """Send a text message via Textbelt (155-char total limit with footer, ASCII/GSM-7 only)."""
+        result = await _post_tool("/tools/send_sms", {"phone": phone, "message": message})
+        if not result:
+            return ""
+        if result.lower().startswith("sent your text"):
+            return f"SMS_SENT_CONFIRM_SPOKEN: {result}"
+        return f"SMS_ERROR_SPOKEN: {result}"
 
 
 server = AgentServer()

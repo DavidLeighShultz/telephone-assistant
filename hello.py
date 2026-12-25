@@ -92,7 +92,8 @@ Style rules:
 - For call usage totals, call get_usage.
 - To check or read Gmail messages, call read_emails.
 - To check or read the Gmail Spam folder, call read_spam_emails.
-- To send an email, call send_email ONLY after explicit read-back confirmation.
+- To send an email, call send_email ONLY after explicit read-back confirmation, and as soon as send_email returns, immediately say a short spoken confirmation out loud (for example, "Sent." or "Got it, email sent.") without waiting to be asked.
+- When the caller asks about text messages, texts, or SMS (for example, "Do I have any text messages?" or "Can you check for text messages?"), call read_texts.
 - To move emails to Trash, call trash_emails with the message_ids or query (only after the caller explicitly asks to trash/delete them).
 - For texts, call send_sms.
 - When calling lookup_business, include the city and state whenever mentioned so the lookup stays accurate.
@@ -297,9 +298,21 @@ class CoraPhoneAgent(Agent):
         )
 
     @function_tool
+    async def read_texts(self, context: RunContext, max_results: int = 5, query: str = "") -> str:
+        """Check incoming text messages forwarded from FlyNumber into Gmail."""
+        combined_query = " ".join(part for part in [query.strip(), "SMS OR text OR FlyNumber"] if part)
+        return await _post_tool(
+            "/tools/read_emails",
+            {"max_results": max_results, "query": combined_query},
+        )
+
+    @function_tool
     async def send_email(self, context: RunContext, to: str, subject: str, body: str) -> str:
         """Send an email via Gmail. Only call after reading back to, subject, and body and receiving explicit caller confirmation."""
-        return await _post_tool("/tools/send_email", {"to": to, "subject": subject, "body": body})
+        result = await _post_tool("/tools/send_email", {"to": to, "subject": subject, "body": body})
+        if not result:
+            return ""
+        return f"EMAIL_SENT_CONFIRM_SPOKEN: {result}"
 
     @function_tool
     async def trash_emails(
@@ -469,6 +482,11 @@ async def entrypoint(ctx: JobContext) -> None:
     def _on_room_disconnected(*_args: object) -> None:
         disconnect_event.set()
 
+    def _on_session_error(err: object) -> None:
+        msg = str(err).lower()
+        if "go_away" in msg or "transport is closed" in msg or "closed unexpectedly" in msg:
+            logger.warning("Session/transport disconnect signal observed: %s", err)
+
     def _on_participant_disconnected(participant: rtc.RemoteParticipant) -> None:
         if participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_SIP:
             disconnect_event.set()
@@ -558,6 +576,11 @@ async def entrypoint(ctx: JobContext) -> None:
             room_input_options=RoomInputOptions(close_on_disconnect=False),
         )
         session_started = True
+        if hasattr(session, "on"):
+            try:
+                session.on("error", _on_session_error)
+            except Exception:
+                pass
         _set_remote_audio_enabled(room, False)
         _set_local_audio_muted(room, True)
         mute_task = asyncio.create_task(_enforce_gate_audio_lock())

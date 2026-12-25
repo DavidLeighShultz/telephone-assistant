@@ -103,6 +103,7 @@ def tracker_get_usage() -> Dict[str, Any]:
 DEFAULT_TZ_NAME = os.getenv("DEFAULT_TIMEZONE", "America/Los_Angeles")
 DEFAULT_TZ = ZoneInfo(DEFAULT_TZ_NAME)
 TOOL_API_KEY = os.getenv("TOOL_API_KEY", "").strip()
+TEXTBELT_API_KEY = os.getenv("TEXTBELT_API_KEY", "").strip()
 USAGE_FILE = os.getenv("USAGE_FILE", "/tmp/voice_usage.json")
 
 FINNHUB_API_KEY = os.getenv("FINNHUB_API_KEY", "").strip()
@@ -1042,12 +1043,101 @@ async def trash_emails(
     }
 
 
+SMS_FOOTER = " *Send reply to 949.620.0762 or assistant.cora@gmail.com"
+SMS_MAX_TOTAL_CHARS = 155
+SMS_MAX_BODY_CHARS = SMS_MAX_TOTAL_CHARS - len(SMS_FOOTER)  # 96 chars
+
+GSM7_BASIC = set(
+    "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?"
+    "¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà"
+)
+GSM7_EXT = set("^{}\\\[~\]|€")
+
+
+def _check_and_sanitize_sms_body(raw_body: str) -> Tuple[Optional[str], Optional[str]]:
+    text = (raw_body or "").strip()
+    if not text:
+        return None, "Need a message to send."
+
+    # Reject curly quotes, emojis, or non-GSM-7/ASCII characters
+    for ch in text:
+        if ch in ("“", "”", "‘", "’"):
+            return None, "Curly quotes are not allowed in texts. Please rephrase with plain quotes and edit your message."
+        if ord(ch) > 127 or (ch not in GSM7_BASIC and ch not in GSM7_EXT):
+            return None, "Emojis or unsupported characters are not allowed in texts. Please edit your message using plain text only."
+
+    # Collapse whitespace to single spaces for predictable SMS framing
+    cleaned = re.sub(r"\s+", " ", text).strip()
+    if len(cleaned) > SMS_MAX_BODY_CHARS:
+        over_by = len(cleaned) - SMS_MAX_BODY_CHARS
+        return (
+            None,
+            f"That text is {len(cleaned) + len(SMS_FOOTER)} characters with the footer, which is {over_by} over the 155-character limit. Please edit and shorten your message.",
+        )
+    return cleaned, None
+
+
+def _normalize_us_phone(raw_phone: str) -> str:
+    digits = re.sub(r"\D", "", raw_phone or "")
+    if len(digits) == 10:
+        return f"+1{digits}"
+    if len(digits) == 11 and digits.startswith("1"):
+        return f"+{digits}"
+    return (raw_phone or "").strip()
+
+
 @app.post("/tools/send_sms")
 async def send_sms(
     req: SmsSendRequest, x_api_key: Optional[str] = Header(default=None)
 ) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
-    return {"result": "Texts aren't hooked up yet."}
+    phone = _normalize_us_phone(req.phone)
+    if not phone:
+        return {"error": "missing_phone", "result": "Need a recipient phone number to send a text."}
+
+    if not TEXTBELT_API_KEY:
+        return {"error": "missing_api_key", "result": "Textbelt API key is not configured on the server."}
+
+    cleaned_body, err_msg = _check_and_sanitize_sms_body(req.message)
+    if err_msg or cleaned_body is None:
+        return {"error": "invalid_message", "result": err_msg or "Please edit your text message."}
+
+    final_message = f"{cleaned_body}{SMS_FOOTER}"
+    if len(final_message) > SMS_MAX_TOTAL_CHARS:
+        return {
+            "error": "length_exceeded",
+            "result": f"That text is {len(final_message)} characters, over the 155-character limit. Please edit your message.",
+        }
+
+    client, owns = _get_client()
+    try:
+        resp = await client.post(
+            "https://textbelt.com/text",
+            data={
+                "phone": phone,
+                "message": final_message,
+                "key": TEXTBELT_API_KEY,
+            },
+            timeout=10.0,
+        )
+        data = resp.json() if resp.text else {}
+    except Exception as exc:
+        return {"error": "request_failed", "result": f"Couldn't send the text to {phone}: {exc}"}
+    finally:
+        if owns:
+            await client.aclose()
+
+    if resp.status_code >= 400 or not isinstance(data, dict) or not data.get("success"):
+        reason = (data or {}).get("error") or f"HTTP {resp.status_code}"
+        return {"error": "textbelt_failed", "provider_response": data, "result": f"Text to {phone} failed: {reason}"}
+
+    return {
+        "success": True,
+        "text_id": data.get("textId", ""),
+        "quota_remaining": data.get("quotaRemaining"),
+        "char_count": len(final_message),
+        "result": f"Sent your text to {phone}.",
+    }
 
 
 @app.post("/tools/read_sms")

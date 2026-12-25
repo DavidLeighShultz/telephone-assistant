@@ -50,6 +50,107 @@ def _extract_headers(headers: List[Dict[str, str]]) -> Dict[str, str]:
     return result
 
 
+SMS_MAX_LENGTH = 160
+SMS_SIGN_OFF = "*Send reply to 949.620.0762 or assistant.cora@gmail.com"
+SMS_SEPARATOR = "\n"
+
+GSM_7_BASIC_CHARS = set(
+    "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?"
+    "¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñü Side"
+    .replace(" Side", "")
+)
+# Exact GSM-7 basic character set (excluding extended escape chars)
+GSM_7_CHARS = set(
+    "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?"
+    "¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñü§"
+)
+
+_REPLACEMENTS = {
+    "\u2018": "'",
+    "\u2019": "'",
+    "\u201c": '"',
+    "\u201d": '"',
+    "\u2013": "-",
+    "\u2014": "-",
+    "\u2026": "...",
+    "\u00a0": " ",
+}
+
+
+def find_non_gsm7_characters(text: str) -> List[str]:
+    """Return unique non-GSM-7 characters present in text."""
+    found: List[str] = []
+    seen = set()
+    for ch in text:
+        if ch not in GSM_7_CHARS and ch not in seen:
+            seen.add(ch)
+            found.append(ch)
+    return found
+
+
+def normalize_sms_text(text: str) -> str:
+    """Replace common curly/typographic characters with ASCII equivalents and collapse whitespace."""
+    normalized = text or ""
+    for src, dst in _REPLACEMENTS.items():
+        normalized = normalized.replace(src, dst)
+    normalized = " ".join(normalized.split())
+    return normalized.strip()
+
+
+def prepare_sms_message(body: str) -> Dict[str, Any]:
+    """Validate and assemble an outbound SMS with mandatory sign-off and 160-char hard limit.
+
+    Blocks sending and returns a warning (with non-GSM-7 character details) if the
+    assembled message exceeds 160 characters. No auto-truncation or force-send override.
+    """
+    raw_body = body or ""
+    non_gsm_raw = find_non_gsm7_characters(raw_body)
+    normalized_body = normalize_sms_text(raw_body)
+    non_gsm_normalized = find_non_gsm7_characters(normalized_body)
+
+    assembled = f"{normalized_body}{SMS_SEPARATOR}{SMS_SIGN_OFF}" if normalized_body else SMS_SIGN_OFF
+    total_length = len(assembled)
+    max_body_length = SMS_MAX_LENGTH - len(SMS_SEPARATOR) - len(SMS_SIGN_OFF)
+
+    warnings: List[str] = []
+    if non_gsm_raw:
+        warnings.append(
+            f"Non-GSM-7/curly characters detected: {', '.join(repr(c) for c in non_gsm_raw)}"
+        )
+
+    if total_length > SMS_MAX_LENGTH:
+        warnings.append(
+            f"Message exceeds {SMS_MAX_LENGTH}-character limit "
+            f"(current total: {total_length} chars; max body length with sign-off: {max_body_length} chars). "
+            "Edit the message manually before sending."
+        )
+        return {
+            "allowed": False,
+            "blocked": True,
+            "message": assembled,
+            "body": normalized_body,
+            "sign_off": SMS_SIGN_OFF,
+            "total_length": total_length,
+            "max_length": SMS_MAX_LENGTH,
+            "max_body_length": max_body_length,
+            "non_gsm7_chars": non_gsm_normalized or non_gsm_raw,
+            "warnings": warnings,
+        }
+
+    return {
+        "allowed": True,
+        "blocked": False,
+        "message": assembled,
+        "body": normalized_body,
+        "sign_off": SMS_SIGN_OFF,
+        "total_length": total_length,
+        "max_length": SMS_MAX_LENGTH,
+        "max_body_length": max_body_length,
+        "non_gsm7_chars": non_gsm_normalized,
+        "warnings": warnings,
+    }
+
+
 def read_recent_emails(
     max_results: int = 5, query: str = "in:inbox"
 ) -> List[Dict[str, Any]]:

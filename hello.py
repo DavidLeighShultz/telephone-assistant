@@ -687,8 +687,25 @@ async def entrypoint(ctx: JobContext) -> None:
                 gate_ok = False
 
             if not gate_ok:
-                logger.info("Passphrase gate failed or timed out; hanging up SIP call.")
+                logger.info("Passphrase gate failed or timed out; silencing session and hanging up SIP call.")
                 disconnect_event.set()
+                _set_local_audio_muted(room, True)
+                _set_remote_audio_enabled(room, False)
+                if session is not None:
+                    interrupt_fn = getattr(session, "interrupt", None)
+                    if callable(interrupt_fn):
+                        try:
+                            res = interrupt_fn()
+                            if asyncio.iscoroutine(res):
+                                await res
+                        except Exception:
+                            pass
+                    aclose_fn = getattr(session, "aclose", None)
+                    if callable(aclose_fn):
+                        try:
+                            await aclose_fn()
+                        except Exception:
+                            pass
                 sip_id = _has_sip_participant(room)
                 await _hangup_sip_participant(room, sip_id)
                 return

@@ -413,6 +413,31 @@ async def _sleep_interruptible(
         raise
 
 
+async def _hangup_sip_participant(room: rtc.Room, sip_identity: Optional[str]) -> None:
+    """Terminate the SIP participant leg via LiveKit API so the phone line actually drops."""
+    resolved_identity = sip_identity or _has_sip_participant(room)
+    lk_url = (os.getenv("LIVEKIT_URL") or os.getenv("LIVEKIT_WS_URL") or "").strip()
+    lk_key = os.getenv("LIVEKIT_API_KEY", "").strip()
+    lk_secret = os.getenv("LIVEKIT_API_SECRET", "").strip()
+    if lk_url and lk_key and lk_secret and room.name and resolved_identity:
+        try:
+            async with api.LiveKitAPI(lk_url, lk_key, lk_secret) as lkapi:
+                await lkapi.room.remove_participant(
+                    api.RoomParticipantIdentity(
+                        room=room.name,
+                        identity=resolved_identity,
+                    )
+                )
+                logger.info("Removed SIP participant %s from room %s.", resolved_identity, room.name)
+                return
+        except Exception as exc:
+            logger.warning("remove_participant failed for SIP identity %s: %s", resolved_identity, exc)
+    try:
+        await room.disconnect()
+    except Exception:
+        pass
+
+
 async def _dispatch_dtmf_once(room: rtc.Room, sip_identity: Optional[str]) -> None:
     resolved_identity = sip_identity or _has_sip_participant(room)
     lk_url = (os.getenv("LIVEKIT_URL") or os.getenv("LIVEKIT_WS_URL") or "").strip()
@@ -644,7 +669,7 @@ async def entrypoint(ctx: JobContext) -> None:
         except RuntimeError as exc:
             logger.info("Skipping greeting because session is no longer running: %s", exc)
 
-        # 6. Mandatory post-greeting passphrase gate (reads PASSPHRASE_PIN from Fly.io secret, 12s window, unlimited retries, hang up on timeout).
+        # 6. Mandatory post-greeting passphrase gate (reads PASSPHRASE_PIN from Fly.io secret, 12s window, unlimited retries, SIP hang-up on timeout).
         if not disconnect_event.is_set() and _is_room_connected(room):
             try:
                 import passphrase_gate
@@ -662,12 +687,10 @@ async def entrypoint(ctx: JobContext) -> None:
                 gate_ok = False
 
             if not gate_ok:
-                logger.info("Passphrase gate failed or timed out; disconnecting call.")
+                logger.info("Passphrase gate failed or timed out; hanging up SIP call.")
                 disconnect_event.set()
-                try:
-                    await room.disconnect()
-                except Exception:
-                    pass
+                sip_id = _has_sip_participant(room)
+                await _hangup_sip_participant(room, sip_id)
                 return
     except asyncio.CancelledError:
         logger.info("Entrypoint cancelled during startup.")

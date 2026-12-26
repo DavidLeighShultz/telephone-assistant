@@ -644,16 +644,17 @@ async def entrypoint(ctx: JobContext) -> None:
         except RuntimeError as exc:
             logger.info("Skipping greeting because session is no longer running: %s", exc)
 
-        # 6. Mandatory post-greeting passphrase gate ("hi cora", 12s window, unlimited retries, hang up on timeout).
+        # 6. Mandatory post-greeting passphrase gate (reads PASSPHRASE_PIN from Fly.io secret, 12s window, unlimited retries, hang up on timeout).
         if not disconnect_event.is_set() and _is_room_connected(room):
             try:
                 import passphrase_gate
+                passphrase_pin = os.getenv("PASSPHRASE_PIN", "").strip()
                 gate_ok = await passphrase_gate.run_passphrase_gate(
                     session=session,
                     room=room,
                     disconnect_event=disconnect_event,
                     timeout_sec=12.0,
-                    passphrase="hi cora",
+                    passphrase=passphrase_pin,
                     success_reply="hey, what's up?",
                 )
             except Exception as exc:

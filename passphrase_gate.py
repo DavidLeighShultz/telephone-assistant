@@ -1,48 +1,35 @@
-"""Passphrase PIN gate for incoming calls in telephone-assistant-tools.
+"""Async passphrase PIN gate for incoming calls in telephone-assistant.
 
 Design:
-- Unprompted right after Cora's initial greeting.
-- 12-second total listening window with unlimited tries and a short cooldown.
-- Voice activity gating (RMS energy + minimum duration) to ignore room tone.
-- Transcript normalization and tolerant/fuzzy matching for "hi cora".
-- Immediate unlock with Cora speaking "hey, what's up?" on match.
-- Hang up if no match occurs before the 12-second deadline.
+- Triggered right after Cora's initial greeting.
+- 12-second total listening window with unlimited tries.
+- Reads PASSPHRASE_PIN from environment (or explicit argument) and normalizes
+  both the expected passphrase and caller transcripts for tolerant telephony matching.
+- Listens to AgentSession user-transcript / speech events and/or LiveKit room
+  transcription events without blocking the asyncio event loop.
+- Speaks success_reply ("hey, what's up?") on match and returns True.
+- Returns False on timeout or disconnect so entrypoint can perform a clean SIP hang-up.
 """
 
 from __future__ import annotations
 
+import asyncio
 import difflib
+import logging
+import os
 import re
 import time
-from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Any, Optional
+
+logger = logging.getLogger("voice-assistant-agent.passphrase-gate")
+
+DEFAULT_UNLOCK_RESPONSE = "hey, what's up?"
+DEFAULT_TARGET_PASSPHRASE = "hi cora"
 
 
-UNLOCK_RESPONSE = "hey, what's up?"
-TARGET_PASSPHRASE = "hi cora"
-
-
-@dataclass
-class GateConfig:
-    window_seconds: float = 12.0
-    cooldown_seconds: float = 0.35
-    min_speech_rms: float = 0.02
-    min_speech_seconds: float = 0.25
-    fuzzy_threshold: float = 0.72
-    unlock_response: str = UNLOCK_RESPONSE
-
-
-@dataclass
-class GateResult:
-    unlocked: bool
-    reason: str
-    transcript: str = ""
-    response_text: Optional[str] = None
-
-
-def normalize_transcript(text: str) -> str:
-    """Normalize speech-to-text output for noisy telephony matching."""
-    cleaned = text.lower().strip()
+def normalize_text(text: str) -> str:
+    """Normalize speech-to-text output and passphrases for telephony matching."""
+    cleaned = (text or "").lower().strip()
     cleaned = re.sub(r"[^a-z0-9\s]", " ", cleaned)
     replacements = {
         "hey": "hi",
@@ -59,84 +46,199 @@ def normalize_transcript(text: str) -> str:
     return " ".join(tokens)
 
 
-def is_passphrase_match(transcript: str, threshold: float = 0.72) -> bool:
-    """Return True if transcript matches 'hi cora' under tolerant rules."""
-    normalized = normalize_transcript(transcript)
+def is_passphrase_match(
+    transcript: str,
+    expected_passphrase: str,
+    threshold: float = 0.72,
+) -> bool:
+    """Return True if transcript matches expected_passphrase under tolerant rules."""
+    target = normalize_text(expected_passphrase)
+    if not target:
+        # Fail closed if PASSPHRASE_PIN is missing or blank.
+        return False
+
+    normalized = normalize_text(transcript)
     if not normalized:
         return False
 
-    if normalized == TARGET_PASSPHRASE or f" {TARGET_PASSPHRASE} " in f" {normalized} ":
+    if normalized == target or f" {target} " in f" {normalized} ":
         return True
 
+    target_len = max(1, len(target.split()))
     tokens = normalized.split()
     for i in range(len(tokens)):
-        for j in range(i + 1, min(len(tokens), i + 4) + 1):
+        for j in range(i + 1, min(len(tokens), i + target_len + 2) + 1):
             window = " ".join(tokens[i:j])
-            ratio = difflib.SequenceMatcher(None, window, TARGET_PASSPHRASE).ratio()
+            ratio = difflib.SequenceMatcher(None, window, target).ratio()
             if ratio >= threshold:
                 return True
 
-    ratio = difflib.SequenceMatcher(None, normalized, TARGET_PASSPHRASE).ratio()
+    ratio = difflib.SequenceMatcher(None, normalized, target).ratio()
     return ratio >= threshold
 
 
-def has_voice_activity(
-    rms_energy: float,
-    duration_seconds: float,
-    config: GateConfig,
+def _extract_transcript_text(event: Any) -> str:
+    """Extract text from LiveKit Agents session events or room transcription args."""
+    if isinstance(event, str):
+        return event.strip()
+    if event is None:
+        return ""
+    for attr in ("transcript", "text", "content"):
+        val = getattr(event, attr, None)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    item = getattr(event, "item", None)
+    if item is not None:
+        content = getattr(item, "content", None)
+        if isinstance(content, list):
+            parts = [str(p).strip() for p in content if isinstance(p, str) and p.strip()]
+            if parts:
+                return " ".join(parts)
+        elif isinstance(content, str) and content.strip():
+            return content.strip()
+    if isinstance(event, dict):
+        for key in ("transcript", "text", "content"):
+            val = event.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return ""
+
+
+async def run_passphrase_gate(
+    session: Any,
+    room: Any,
+    disconnect_event: Optional[asyncio.Event] = None,
+    timeout_sec: float = 12.0,
+    passphrase: Optional[str] = None,
+    success_reply: str = DEFAULT_UNLOCK_RESPONSE,
+    fuzzy_threshold: float = 0.72,
 ) -> bool:
-    """Basic voice activity gate to skip silence and brief noise spikes."""
-    return rms_energy >= config.min_speech_rms and duration_seconds >= config.min_speech_seconds
+    """Await a matching caller passphrase within timeout_sec (unlimited retries).
 
-
-def run_passphrase_gate(
-    listen_segment: Callable[[float], tuple[float, float, str]],
-    speak: Callable[[str], None],
-    hangup: Callable[[], None],
-    config: Optional[GateConfig] = None,
-) -> GateResult:
-    """Run the 12-second unlimited-try passphrase gate after Cora's greeting.
-
-    listen_segment(remaining_seconds) -> (rms_energy, duration_seconds, transcript)
+    Returns True on match (after speaking success_reply), or False on timeout,
+    missing secret, error, or disconnect.
     """
-    cfg = config or GateConfig()
-    deadline = time.monotonic() + cfg.window_seconds
-    last_transcript = ""
+    expected = (passphrase if passphrase is not None else os.getenv("PASSPHRASE_PIN", "")).strip()
+    if not expected:
+        logger.warning("PASSPHRASE_PIN is empty or unset; failing closed.")
+        return False
 
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            hangup()
-            return GateResult(
-                unlocked=False,
-                reason="timeout",
-                transcript=last_transcript,
-                response_text=None,
-            )
+    transcript_queue: asyncio.Queue[str] = asyncio.Queue()
+    loop = asyncio.get_running_loop()
 
-        rms, duration, transcript = listen_segment(remaining)
-        if transcript:
-            last_transcript = transcript
+    def _enqueue_transcript(text: str) -> None:
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return
+        try:
+            if loop.is_closed():
+                return
+            loop.call_soon_threadsafe(transcript_queue.put_nowait, cleaned)
+        except Exception:
+            pass
 
-        if has_voice_activity(rms, duration, cfg) and is_passphrase_match(
-            transcript, threshold=cfg.fuzzy_threshold
+    def _on_user_input_transcribed(event: Any) -> None:
+        # Accept final transcripts (and interim if final flag is absent).
+        is_final = getattr(event, "is_final", None)
+        if is_final is False:
+            return
+        text = _extract_transcript_text(event)
+        if text:
+            _enqueue_transcript(text)
+
+    def _on_conversation_item_added(event: Any) -> None:
+        item = getattr(event, "item", None)
+        role = getattr(item, "role", None) or (event.get("role") if isinstance(event, dict) else None)
+        if role and str(role).lower() not in ("user", "caller"):
+            return
+        text = _extract_transcript_text(event)
+        if text:
+            _enqueue_transcript(text)
+
+    def _on_transcription_received(segments: Any, participant: Any = None, *_args: Any) -> None:
+        # Ignore transcripts from the local agent itself.
+        local_p = getattr(room, "local_participant", None)
+        if participant is not None and local_p is not None and participant == local_p:
+            return
+        if isinstance(segments, (list, tuple)):
+            parts = []
+            for seg in segments:
+                if getattr(seg, "final", True) is False:
+                    continue
+                txt = getattr(seg, "text", None) or (seg.get("text") if isinstance(seg, dict) else "")
+                if txt:
+                    parts.append(str(txt).strip())
+            if parts:
+                _enqueue_transcript(" ".join(parts))
+
+    attached_session_handlers: list[tuple[str, Any]] = []
+    if session is not None and hasattr(session, "on"):
+        for event_name, handler in (
+            ("user_input_transcribed", _on_user_input_transcribed),
+            ("conversation_item_added", _on_conversation_item_added),
         ):
-            speak(cfg.unlock_response)
-            return GateResult(
-                unlocked=True,
-                reason="matched",
-                transcript=transcript,
-                response_text=cfg.unlock_response,
-            )
+            try:
+                session.on(event_name, handler)
+                attached_session_handlers.append((event_name, handler))
+            except Exception:
+                pass
 
-        time_left = deadline - time.monotonic()
-        if time_left <= 0:
-            hangup()
-            return GateResult(
-                unlocked=False,
-                reason="timeout",
-                transcript=last_transcript,
-                response_text=None,
-            )
+    room_handler_attached = False
+    if room is not None and hasattr(room, "on"):
+        try:
+            room.on("transcription_received", _on_transcription_received)
+            room_handler_attached = True
+        except Exception:
+            pass
 
-        time.sleep(min(cfg.cooldown_seconds, time_left))
+    deadline = time.monotonic() + max(0.5, float(timeout_sec))
+    matched = False
+
+    try:
+        while True:
+            if disconnect_event is not None and disconnect_event.is_set():
+                return False
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                logger.info("Passphrase gate timed out after %.1fs.", timeout_sec)
+                return False
+
+            try:
+                transcript = await asyncio.wait_for(transcript_queue.get(), timeout=remaining)
+            except asyncio.TimeoutError:
+                logger.info("Passphrase gate timed out waiting for transcript.")
+                return False
+
+            logger.info("Passphrase gate heard transcript: %r", transcript)
+            if is_passphrase_match(transcript, expected, threshold=fuzzy_threshold):
+                matched = True
+                break
+            # Unlimited retries within the remaining 12s window.
+    finally:
+        if session is not None and hasattr(session, "off"):
+            for event_name, handler in attached_session_handlers:
+                try:
+                    session.off(event_name, handler)
+                except Exception:
+                    pass
+        if room_handler_attached and room is not None and hasattr(room, "off"):
+            try:
+                room.off("transcription_received", _on_transcription_received)
+            except Exception:
+                pass
+
+    if not matched:
+        return False
+
+    try:
+        await asyncio.wait_for(
+            session.generate_reply(
+                instructions=f"Say exactly: {success_reply}"
+            ),
+            timeout=6.0,
+        )
+    except Exception as exc:
+        logger.warning("Failed to speak passphrase unlock reply: %s", exc)
+
+    return True

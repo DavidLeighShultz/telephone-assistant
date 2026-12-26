@@ -193,6 +193,8 @@ async def run_passphrase_gate(
 
     deadline = time.monotonic() + max(0.5, float(timeout_sec))
     matched = False
+    last_norm_transcript = ""
+    last_transcript_ts = 0.0
 
     try:
         while True:
@@ -209,6 +211,13 @@ async def run_passphrase_gate(
             except asyncio.TimeoutError:
                 logger.info("Passphrase gate timed out waiting for transcript.")
                 return False
+
+            now_ts = time.monotonic()
+            norm_t = normalize_text(transcript)
+            if norm_t and norm_t == last_norm_transcript and (now_ts - last_transcript_ts) < 1.5:
+                continue
+            last_norm_transcript = norm_t
+            last_transcript_ts = now_ts
 
             logger.info("Passphrase gate heard transcript: %r", transcript)
             if is_passphrase_match(transcript, expected, threshold=fuzzy_threshold):

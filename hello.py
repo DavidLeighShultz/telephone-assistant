@@ -643,6 +643,31 @@ async def entrypoint(ctx: JobContext) -> None:
             logger.warning("Initial greeting timed out; continuing live session.")
         except RuntimeError as exc:
             logger.info("Skipping greeting because session is no longer running: %s", exc)
+
+        # 6. Mandatory post-greeting passphrase gate ("hi cora", 12s window, unlimited retries, hang up on timeout).
+        if not disconnect_event.is_set() and _is_room_connected(room):
+            try:
+                import passphrase_gate
+                gate_ok = await passphrase_gate.run_passphrase_gate(
+                    session=session,
+                    room=room,
+                    disconnect_event=disconnect_event,
+                    timeout_sec=12.0,
+                    passphrase="hi cora",
+                    success_reply="hey, what's up?",
+                )
+            except Exception as exc:
+                logger.warning("Passphrase gate error; disconnecting for security: %s", exc)
+                gate_ok = False
+
+            if not gate_ok:
+                logger.info("Passphrase gate failed or timed out; disconnecting call.")
+                disconnect_event.set()
+                try:
+                    await room.disconnect()
+                except Exception:
+                    pass
+                return
     except asyncio.CancelledError:
         logger.info("Entrypoint cancelled during startup.")
     finally:

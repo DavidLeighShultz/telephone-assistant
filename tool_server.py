@@ -1051,7 +1051,7 @@ GSM7_BASIC = set(
     "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?"
     "¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà"
 )
-GSM7_EXT = set("^{}\\\[~\]|€")
+GSM7_EXT = set(r"^{}\[~]|€")
 
 
 def _check_and_sanitize_sms_body(raw_body: str) -> Tuple[Optional[str], Optional[str]]:
@@ -1122,6 +1122,7 @@ async def send_sms(
         )
         data = resp.json() if resp.text else {}
     except Exception as exc:
+        print(f"[send_sms] request_failed phone={phone!r} error={exc!r}", flush=True)
         return {"error": "request_failed", "result": f"Couldn't send the text to {phone}: {exc}"}
     finally:
         if owns:
@@ -1129,6 +1130,7 @@ async def send_sms(
 
     if resp.status_code >= 400 or not isinstance(data, dict) or not data.get("success"):
         reason = (data or {}).get("error") or f"HTTP {resp.status_code}"
+        print(f"[send_sms] textbelt_failed phone={phone!r} status={resp.status_code} reason={reason!r} response={data!r}", flush=True)
         return {"error": "textbelt_failed", "provider_response": data, "result": f"Text to {phone} failed: {reason}"}
 
     return {

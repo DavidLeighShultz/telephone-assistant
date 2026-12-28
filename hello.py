@@ -32,8 +32,8 @@ TOOL_API_KEY = os.getenv("TOOL_API_KEY", "").strip()
 
 DTMF_DELAY_SEC = 20.0
 DTMF_DIGIT = (os.getenv("DTMF_DIGIT", "1").strip()[:1] or "1")
-POST_DTMF_PAUSE_SEC = 12.0
-TOTAL_STARTUP_BUDGET_SEC = 32.0
+POST_DTMF_PAUSE_SEC = 20.0
+TOTAL_STARTUP_BUDGET_SEC = 40.0
 TOOL_TIMEOUT_SEC = float(os.getenv("TOOL_TIMEOUT_SEC", "4.5"))
 MAX_TOOL_RESULT_CHARS = int(os.getenv("MAX_TOOL_RESULT_CHARS", "1200"))
 LA_TZ = ZoneInfo("America/Los_Angeles")
@@ -114,6 +114,7 @@ def _format_tool_payload(data: object, max_chars: int) -> str:
 
 
 _active_call_disconnected: Optional[asyncio.Event] = None
+_passphrase_unlocked: bool = False
 _web_search_inflight: dict[str, asyncio.Task[str]] = {}
 
 
@@ -122,7 +123,9 @@ def _is_call_stale() -> bool:
 
 
 async def _post_tool(path: str, payload: dict, max_retries: int = 0) -> str:
-    if path != "/tools/log_call" and _is_call_stale():
+    if path != "/tools/log_call" and (_is_call_stale() or not _passphrase_unlocked):
+        if not _passphrase_unlocked:
+            logger.info("Blocked tool call %s while passphrase gate is locked.", path)
         return ""
     if not TOOL_SERVER_URL:
         return "Live lookup isn't set up right now."
@@ -504,10 +507,11 @@ async def entrypoint(ctx: JobContext) -> None:
     await ctx.connect()
     logger.info("Room connected; starting session and locking audio for full 32s gate.")
 
-    global _active_call_disconnected
+    global _active_call_disconnected, _passphrase_unlocked
     room = ctx.room
     disconnect_event = asyncio.Event()
     _active_call_disconnected = disconnect_event
+    _passphrase_unlocked = False
     gate_complete = False
 
     def _on_room_disconnected(*_args: object) -> None:
@@ -630,12 +634,12 @@ async def entrypoint(ctx: JobContext) -> None:
         except Exception as exc:
             logger.warning("DTMF send error (continuing 32s gate): %s", exc)
 
-        # 3. 12s post-DTMF pause with audio still locked out.
+        # 3. 20s post-DTMF pause with audio still locked out.
         if not await _sleep_interruptible(POST_DTMF_PAUSE_SEC, disconnect_event, room):
             logger.info("Caller disconnected during 12s post-DTMF pause.")
             return
 
-        # 4. Enforce full 32s gate from connect before unlocking audio or greeting.
+        # 4. Enforce full 40s gate from connect before unlocking audio or greeting.
         elapsed = time.monotonic() - start_ts
         if elapsed < TOTAL_STARTUP_BUDGET_SEC:
             if not await _sleep_interruptible(TOTAL_STARTUP_BUDGET_SEC - elapsed, disconnect_event, room):
@@ -645,7 +649,7 @@ async def entrypoint(ctx: JobContext) -> None:
         if disconnect_event.is_set() or not _is_room_connected(room):
             return
 
-        # 5. Full 32s gate complete: unlock caller & assistant audio, then trigger Cora greeting.
+        # 5. Full 40s gate complete: unlock caller & assistant audio, then trigger Cora greeting.
         gate_complete = True
         if mute_task is not None and not mute_task.done():
             mute_task.cancel()
@@ -664,6 +668,7 @@ async def entrypoint(ctx: JobContext) -> None:
                 ),
                 timeout=8.0,
             )
+            logger.info("Initial greeting sent after 40s hold.")
         except asyncio.TimeoutError:
             logger.warning("Initial greeting timed out; continuing live session.")
         except RuntimeError as exc:
@@ -686,7 +691,10 @@ async def entrypoint(ctx: JobContext) -> None:
                 logger.warning("Passphrase gate error; disconnecting for security: %s", exc)
                 gate_ok = False
 
-            if not gate_ok:
+            if gate_ok:
+                _passphrase_unlocked = True
+                logger.info("Passphrase gate unlocked; tools are now enabled.")
+            else:
                 logger.info("Passphrase gate failed or timed out; silencing session and hanging up SIP call.")
                 disconnect_event.set()
                 _set_local_audio_muted(room, True)

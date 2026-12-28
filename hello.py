@@ -32,8 +32,8 @@ TOOL_API_KEY = os.getenv("TOOL_API_KEY", "").strip()
 
 DTMF_DELAY_SEC = 20.0
 DTMF_DIGIT = (os.getenv("DTMF_DIGIT", "1").strip()[:1] or "1")
-POST_DTMF_PAUSE_SEC = 20.0
-TOTAL_STARTUP_BUDGET_SEC = 40.0
+POST_DTMF_PAUSE_SEC = 15.0
+TOTAL_STARTUP_BUDGET_SEC = 35.0
 TOOL_TIMEOUT_SEC = float(os.getenv("TOOL_TIMEOUT_SEC", "4.5"))
 MAX_TOOL_RESULT_CHARS = int(os.getenv("MAX_TOOL_RESULT_CHARS", "1200"))
 LA_TZ = ZoneInfo("America/Los_Angeles")
@@ -83,7 +83,7 @@ Style rules:
 - Keep answers short and easy to hear on a phone line.
 - For live prices like Bitcoin, gold, or stocks (including day high and low), always call get_quote first.
 - For weather, temperature, wind speed/direction, gusts, or precipitation, always call get_weather.
-- For prices of cars, groceries, electronics, or consumer items, call get_price.
+- For prices of cars, groceries, electronics, or consumer products, call get_price.
 - For current time or dates, use get_time or the California time above.
 - For recent headlines or schedules, call get_news. When asked to read a full story or article, call read_article.
 - For daily, recent, or past game or league scores, call get_sports_scores.
@@ -95,7 +95,7 @@ Style rules:
 - To send an email, call send_email ONLY after explicit read-back confirmation, and as soon as send_email returns, immediately say a short spoken confirmation out loud (for example, "Sent." or "Got it, email sent.") without waiting to be asked.
 - When the caller asks about text messages, texts, or SMS (for example, "Do I have any text messages?" or "Can you check for text messages?"), call read_texts.
 - To move emails to Trash, call trash_emails with the message_ids or query (only after the caller explicitly asks to trash/delete them).
-- For texts, call send_sms. Every outbound text has a hard 155-character total limit (including the footer *Send reply to 949.620.0762 or assistant.cora@gmail.com) and must use plain ASCII/GSM-7 characters only (no emojis, Unicode, or curly quotes). If send_sms returns an over-limit or character error, warn the caller and ask them to edit the message before trying again.
+- For texts, call send_sms. Every outbound text has a hard 155-character total limit (including the footer *send reply to 949.620.0762 or assistant.cora@gmail.com) and must use plain ASCII/GSM-7 characters only (no emojis, Unicode, or curly quotes). If send_sms returns an over-limit or character error, warn the caller and ask them to edit the message before trying again.
 - Immediately after send_sms returns, ALWAYS speak a short confirmation out loud naming the recipient (for example, "Sent your text to [phone].") if it succeeded, or state the error plainly without claiming it sent if it failed.
 - When calling lookup_business, include the city and state whenever mentioned so the lookup stays accurate.
 """
@@ -363,7 +363,7 @@ def _has_sip_participant(room: rtc.Room) -> str | None:
 
 
 def _set_remote_audio_enabled(room: rtc.Room, enabled: bool) -> None:
-    """Mute/unmute remote SIP audio tracks during the full 32s silent gate."""
+    """Mute/unmute remote SIP audio tracks during the startup gate."""
     for participant in room.remote_participants.values():
         if participant.kind != rtc.ParticipantKind.PARTICIPANT_KIND_SIP:
             continue
@@ -477,11 +477,11 @@ async def _dispatch_dtmf_once(room: rtc.Room, sip_identity: Optional[str]) -> No
         logger.info("Sent DTMF digit '%s' once via local_participant.publish_dtmf.", DTMF_DIGIT)
         return
 
-    logger.warning("No DTMF send method available; continuing 32s sequence.")
+    logger.warning("No DTMF send method available; continuing startup sequence.")
 
 
 def _set_local_audio_muted(room: rtc.Room, muted: bool) -> None:
-    """Mute/unmute assistant output audio publications during the 32s gate."""
+    """Mute/unmute assistant output audio publications during the startup gate."""
     local_participant = getattr(room, "local_participant", None)
     if local_participant is None:
         return
@@ -505,7 +505,7 @@ async def entrypoint(ctx: JobContext) -> None:
     start_ts = time.monotonic()
     # Connect immediately on first ring.
     await ctx.connect()
-    logger.info("Room connected; starting session and locking audio for full 32s gate.")
+    logger.info("Room connected; starting session and locking audio for startup gate.")
 
     global _active_call_disconnected, _passphrase_unlocked
     room = ctx.room
@@ -601,7 +601,7 @@ async def entrypoint(ctx: JobContext) -> None:
 
     try:
         # Start AgentSession immediately so room/audio/realtime linking happens upfront,
-        # while keeping both caller and assistant audio locked out for the full 32s gate.
+        # while keeping both caller and assistant audio locked out for the startup gate.
         session = AgentSession(
             llm=google.realtime.RealtimeModel(model=GEMINI_LIVE_MODEL, voice="Kore"),
         )
@@ -632,24 +632,24 @@ async def entrypoint(ctx: JobContext) -> None:
         except asyncio.CancelledError:
             return
         except Exception as exc:
-            logger.warning("DTMF send error (continuing 32s gate): %s", exc)
+            logger.warning("DTMF send error (continuing startup gate): %s", exc)
 
-        # 3. 20s post-DTMF pause with audio still locked out.
+        # 3. 15s post-DTMF pause with audio still locked out.
         if not await _sleep_interruptible(POST_DTMF_PAUSE_SEC, disconnect_event, room):
-            logger.info("Caller disconnected during 12s post-DTMF pause.")
+            logger.info("Caller disconnected during 15s post-DTMF pause.")
             return
 
-        # 4. Enforce full 40s gate from connect before unlocking audio or greeting.
+        # 4. Enforce startup budget from connect before unlocking audio or greeting.
         elapsed = time.monotonic() - start_ts
         if elapsed < TOTAL_STARTUP_BUDGET_SEC:
             if not await _sleep_interruptible(TOTAL_STARTUP_BUDGET_SEC - elapsed, disconnect_event, room):
-                logger.info("Caller disconnected during final 32s hold.")
+                logger.info("Caller disconnected during final startup hold.")
                 return
 
         if disconnect_event.is_set() or not _is_room_connected(room):
             return
 
-        # 5. Full 40s gate complete: unlock caller & assistant audio, then trigger Cora greeting.
+        # 5. Startup gate complete: unlock caller & assistant audio, then trigger Cora greeting.
         gate_complete = True
         if mute_task is not None and not mute_task.done():
             mute_task.cancel()
@@ -668,7 +668,7 @@ async def entrypoint(ctx: JobContext) -> None:
                 ),
                 timeout=8.0,
             )
-            logger.info("Initial greeting sent after 40s hold.")
+            logger.info("Initial greeting sent after %.0fs hold.", TOTAL_STARTUP_BUDGET_SEC)
         except asyncio.TimeoutError:
             logger.warning("Initial greeting timed out; continuing live session.")
         except RuntimeError as exc:

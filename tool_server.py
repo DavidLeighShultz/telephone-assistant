@@ -112,6 +112,7 @@ EXA_API_KEY = os.getenv("EXA_API_KEY", "").strip()
 SERPER_API_KEY = os.getenv("SERPER_API_KEY", "").strip()
 FIRECRAWL_API_KEY = os.getenv("FIRECRAWL_API_KEY", "").strip()
 SERPAPI_API_KEY = os.getenv("SERPAPI_API_KEY", "").strip()
+ENABLE_SERPAPI_FALLBACK = os.getenv("ENABLE_SERPAPI_FALLBACK", "false").strip().lower() in ("1", "true", "yes", "on")
 OPENWEATHER_API_KEY = os.getenv("OPENWEATHER_API_KEY", "").strip()
 API_SPORTS_KEY = os.getenv("API_SPORTS_KEY", "").strip()
 TMDB_API_KEY = os.getenv("TMDB_API_KEY", "").strip()
@@ -149,6 +150,14 @@ _ESPN_TEAMS_TTL_SEC = 86400.0  # 24 hours
 _RSS_CACHE: Dict[str, Tuple[float, str, List[Dict[str, str]]]] = {}
 _RSS_CACHE_TTL_SEC = 90.0
 _RSS_CACHE_MAX = 128
+
+_SEARCH_CACHE: Dict[Tuple[str, int], Tuple[float, List[Dict[str, str]]]] = {}
+_SEARCH_CACHE_TTL_SEC = 300.0  # 10-minute TTL to prevent duplicate quota drain
+_SEARCH_CACHE_MAX = 128
+
+_QUOTE_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_QUOTE_CACHE_TTL_SEC = 45.0  # short TTL to absorb bursty get_quote retries
+_QUOTE_CACHE_MAX = 128
 
 SPORTS_RSS_FEEDS = [
     ("ESPN Top Headlines", "https://www.espn.com/espn/rss/news"),
@@ -703,6 +712,9 @@ async def get_quote(
     raw_sym = (req.symbol or "").strip().upper()
     if not raw_sym:
         return {"result": "Need a ticker or crypto symbol for that."}
+    q_cached = _QUOTE_CACHE.get(raw_sym)
+    if q_cached and (time.monotonic() - q_cached[0]) < _QUOTE_CACHE_TTL_SEC:
+        return q_cached[1]
 
     display_name = (
         "Gold (COMEX futures)"
@@ -722,7 +734,9 @@ async def get_quote(
             msg = f"Bitcoin is around ${price:,.2f}"
             if chg is not None:
                 msg += f" ({float(chg):+.2f}% over 24 hours)"
-            return {"result": msg + "."}
+            out = {"result": msg + "."}
+            _ttl_cache_set(_QUOTE_CACHE, raw_sym, (time.monotonic(), out), _QUOTE_CACHE_MAX)
+            return out
 
     if FINNHUB_API_KEY and "-" not in sym and "=" not in sym:
         data = await _get_json(
@@ -1043,9 +1057,9 @@ async def trash_emails(
     }
 
 
-SMS_FOOTER = " *Send reply to 949.620.0762 or assistant.cora@gmail.com"
+SMS_FOOTER = " *send reply to 949.620.0762 or assistant.cora at gmail"
 SMS_MAX_TOTAL_CHARS = 155
-SMS_MAX_BODY_CHARS = SMS_MAX_TOTAL_CHARS - len(SMS_FOOTER)  # 96 chars
+SMS_MAX_BODY_CHARS = SMS_MAX_TOTAL_CHARS - len(SMS_FOOTER)  # 100 chars
 
 GSM7_BASIC = set(
     "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?"
@@ -1484,26 +1498,36 @@ async def _search_wiki(query: str, limit: int) -> List[Dict[str, str]]:
 
 
 async def search_chain(query: str, limit: int = 5) -> List[Dict[str, str]]:
-    keyed_tasks = []
-    if TAVILY_API_KEY:
-        keyed_tasks.append(_search_tavily(query, limit))
-    if SERPER_API_KEY:
-        keyed_tasks.append(_search_serper(query, limit))
-    if EXA_API_KEY:
-        keyed_tasks.append(_search_exa(query, limit))
-    if SERPAPI_API_KEY:
-        keyed_tasks.append(_search_serpapi(query, limit))
+    norm_q = re.sub(r"\s+", " ", (query or "").strip().lower())
+    if not norm_q:
+        return []
+    safe_limit = max(1, min(int(limit or 5), 10))
+    cache_key = (norm_q, safe_limit)
+    cached = _SEARCH_CACHE.get(cache_key)
+    if cached and (time.monotonic() - cached[0]) < _SEARCH_CACHE_TTL_SEC:
+        return cached[1]
 
-    if keyed_tasks:
-        results_list = await asyncio.gather(*keyed_tasks, return_exceptions=True)
-        for res in results_list:
+    # Sequential stop-on-first-hit for keyed providers (no parallel quota fan-out)
+    ordered_keyed = [
+        ("tavily", TAVILY_API_KEY, _search_tavily),
+        ("serper", SERPER_API_KEY, _search_serper),
+        ("exa", EXA_API_KEY, _search_exa),
+    ]
+    for provider_name, api_key, fn in ordered_keyed:
+        if not api_key:
+            continue
+        try:
+            res = await fn(norm_q, safe_limit)
             if isinstance(res, list) and res:
+                _ttl_cache_set(_SEARCH_CACHE, cache_key, (time.monotonic(), res), _SEARCH_CACHE_MAX)
                 return res
+        except Exception:
+            continue
 
     # Guarded parallel race for free no-key fallbacks with deadline
     fallback_coros = [
-        asyncio.create_task(_search_ddg(query, limit)),
-        asyncio.create_task(_search_wiki(query, limit)),
+        asyncio.create_task(_search_ddg(norm_q, safe_limit)),
+        asyncio.create_task(_search_wiki(norm_q, safe_limit)),
     ]
     try:
         done, pending = await asyncio.wait(
@@ -1517,6 +1541,7 @@ async def search_chain(query: str, limit: int = 5) -> List[Dict[str, str]]:
                 if res:
                     for p in pending:
                         p.cancel()
+                    _ttl_cache_set(_SEARCH_CACHE, cache_key, (time.monotonic(), res), _SEARCH_CACHE_MAX)
                     return res
         if pending:
             done2, _ = await asyncio.wait(pending, timeout=0.6)
@@ -1524,10 +1549,22 @@ async def search_chain(query: str, limit: int = 5) -> List[Dict[str, str]]:
                 if not task.cancelled() and task.exception() is None:
                     res = task.result()
                     if res:
+                        _ttl_cache_set(_SEARCH_CACHE, cache_key, (time.monotonic(), res), _SEARCH_CACHE_MAX)
                         return res
     except Exception:
         for t in fallback_coros:
             t.cancel()
+
+    # Last-resort SerpApi fallback only when explicitly enabled
+    if SERPAPI_API_KEY and ENABLE_SERPAPI_FALLBACK:
+        try:
+            res = await _search_serpapi(norm_q, safe_limit)
+            if isinstance(res, list) and res:
+                _ttl_cache_set(_SEARCH_CACHE, cache_key, (time.monotonic(), res), _SEARCH_CACHE_MAX)
+                return res
+        except Exception:
+            pass
+
     return []
 
 
@@ -2428,7 +2465,6 @@ async def lookup_business(
         _lookup_photon(primary_q),
         _lookup_census(primary_q),
         _lookup_open_meteo_place(primary_q),
-        search_chain(f"{primary_q} street address phone number", limit=5),
     ]
     if alt_q:
         tasks.append(_lookup_photon(alt_q))
@@ -2439,8 +2475,8 @@ async def lookup_business(
     photon_res = gathered[1] if isinstance(gathered[1], dict) else {}
     census_res = gathered[2] if isinstance(gathered[2], dict) else {}
     om_res = gathered[3] if isinstance(gathered[3], dict) else {}
-    search_results = gathered[4] if isinstance(gathered[4], list) else []
-    alt_photon = gathered[5] if alt_q and len(gathered) > 5 and isinstance(gathered[5], dict) else {}
+    alt_photon = gathered[4] if alt_q and len(gathered) > 4 and isinstance(gathered[4], dict) else {}
+    search_results: List[Dict[str, str]] = []
 
     sources_used: List[str] = []
     address = phone = email = website = ""
@@ -2461,6 +2497,11 @@ async def lookup_business(
             email = hit["email"]
         if not website and hit.get("website"):
             website = hit["website"]
+
+    if not (address and _has_street_number(address) and phone):
+        fb_hits = await search_chain(f"{primary_q} street address phone number", limit=5)
+        if isinstance(fb_hits, list):
+            search_results = fb_hits
 
     found_emails: List[str] = [email] if email else []
     for r in search_results:

@@ -782,25 +782,26 @@ async def get_quote(
             day_high = meta.get("regularMarketDayHigh")
             day_low = meta.get("regularMarketDayLow")
             market_time = meta.get("regularMarketTime")
-            prev = meta.get("chartPreviousClose") or meta.get("previousClose")
-
             quote_series = ((results[0].get("indicators") or {}).get("quote") or [{}])[0]
             closes = quote_series.get("close") or []
             highs = quote_series.get("high") or []
             lows = quote_series.get("low") or []
             timestamps = results[0].get("timestamp") or []
 
-            if price is None:
-                for idx in range(len(closes) - 1, -1, -1):
-                    if closes[idx] is not None:
-                        price = closes[idx]
-                        if idx < len(timestamps):
-                            market_time = timestamps[idx]
-                        if day_high is None and idx < len(highs) and highs[idx] is not None:
-                            day_high = highs[idx]
-                        if day_low is None and idx < len(lows) and lows[idx] is not None:
-                            day_low = lows[idx]
-                        break
+            valid_closes = [
+                (idx, float(val))
+                for idx, val in enumerate(closes)
+                if val is not None
+            ]
+
+            if price is None and valid_closes:
+                last_idx, price = valid_closes[-1]
+                if last_idx < len(timestamps):
+                    market_time = timestamps[last_idx]
+                if day_high is None and last_idx < len(highs) and highs[last_idx] is not None:
+                    day_high = highs[last_idx]
+                if day_low is None and last_idx < len(lows) and lows[last_idx] is not None:
+                    day_low = lows[last_idx]
             else:
                 if day_high is None:
                     for val in reversed(highs):
@@ -813,17 +814,28 @@ async def get_quote(
                             day_low = val
                             break
 
+            prev = meta.get("previousClose")
+            if prev is None and len(valid_closes) >= 2:
+                prev = valid_closes[-2][1]
+            if prev is None:
+                prev = meta.get("chartPreviousClose")
+
             if price is not None:
-                msg = f"{display_name} last traded at ${float(price):,.2f}"
-                if prev:
-                    diff = float(price) - float(prev)
-                    pct = (diff / float(prev)) * 100.0 if float(prev) else 0.0
-                    msg += f" ({diff:+,.2f}, {pct:+.2f}%)"
+                price_f = float(price)
+                msg = f"{display_name} last traded at ${price_f:,.2f}"
+                if prev is not None and float(prev) != 0.0:
+                    prev_f = float(prev)
+                    diff = price_f - prev_f
+                    pct = (diff / prev_f) * 100.0
+                    direction = "up" if diff > 0 else ("down" if diff < 0 else "flat")
+                    msg += f" ({direction} {abs(diff):,.2f}, {pct:+.2f}% vs prior close ${prev_f:,.2f})"
                 if day_high is not None and day_low is not None:
                     msg += f", day high ${float(day_high):,.2f}, day low ${float(day_low):,.2f}"
                 if market_time:
                     msg += f" as of {_format_ts(market_time)}"
-                return {"result": msg + "."}
+                out = {"result": msg + "."}
+                _ttl_cache_set(_QUOTE_CACHE, raw_sym, (time.monotonic(), out), _QUOTE_CACHE_MAX)
+                return out
 
     fb = await search_chain(f"{raw_sym} last closing price high low USD", limit=2)
     if fb:

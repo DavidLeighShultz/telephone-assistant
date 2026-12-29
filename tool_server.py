@@ -132,6 +132,18 @@ ARTICLE_TIMEOUT_SEC = 4.0
 FALLBACK_SEARCH_TIMEOUT_SEC = 1.8
 FEED_TIMEOUT_SEC = 2.0
 
+FAST_ROUTE_TIMEOUT_SEC = 4.2
+RESEARCH_ROUTE_TIMEOUT_SEC = 6.5
+USAGE_ROUTE_TIMEOUT_SEC = 4.0
+
+
+async def _run_with_budget(coro, budget_sec: float, label: str, fallback_payload: Dict[str, Any]) -> Dict[str, Any]:
+    try:
+        return await asyncio.wait_for(coro, timeout=budget_sec)
+    except asyncio.TimeoutError:
+        print(f"[{label}] timeout_budget_exceeded budget={budget_sec}s", flush=True)
+        return dict(fallback_payload)
+
 _http_client: Optional[httpx.AsyncClient] = None
 
 # Bounded TTL caches (guarded for 256MB machine constraints)
@@ -934,72 +946,78 @@ async def get_quote(
     req: QuoteRequest, x_api_key: Optional[str] = Header(default=None)
 ) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
-    batch_syms = [s.strip().upper() for s in (req.symbols or []) if (s or "").strip()]
-    if batch_syms:
-        tasks = [
-            asyncio.wait_for(_fetch_single_quote(s), timeout=TIMEOUT_SEC + 1.0)
-            for s in batch_syms[:20]
-        ]
-        gathered = await asyncio.gather(*tasks, return_exceptions=True)
-        quotes: List[Dict[str, Any]] = []
-        lines: List[str] = []
-        for s, item in zip(batch_syms[:20], gathered):
-            if isinstance(item, dict):
-                quotes.append(item)
-                lines.append(f"- {item.get('result', '')}")
-            else:
-                err_item = {
-                    "symbol": s,
-                    "error": "timeout_or_error",
-                    "result": f"Timed out or failed fetching {s}.",
-                }
-                quotes.append(err_item)
-                lines.append(f"- {err_item['result']}")
-        return {"quotes": quotes, "result": "\n".join(lines)}
-
-    raw_sym = (req.symbol or "").strip().upper()
-    if not raw_sym:
-        return {"result": "Need a ticker or crypto symbol for that."}
-    try:
-        return await asyncio.wait_for(_fetch_single_quote(raw_sym), timeout=TIMEOUT_SEC + 1.0)
-    except asyncio.TimeoutError:
-        return {"symbol": raw_sym, "error": "timeout", "result": f"Quote lookup for {raw_sym} timed out."}
+    async def _impl(req) -> Dict[str, Any]:
+        batch_syms = [s.strip().upper() for s in (req.symbols or []) if (s or "").strip()]
+        if batch_syms:
+            tasks = [
+                asyncio.wait_for(_fetch_single_quote(s), timeout=TIMEOUT_SEC + 1.0)
+                for s in batch_syms[:20]
+            ]
+            gathered = await asyncio.gather(*tasks, return_exceptions=True)
+            quotes: List[Dict[str, Any]] = []
+            lines: List[str] = []
+            for s, item in zip(batch_syms[:20], gathered):
+                if isinstance(item, dict):
+                    quotes.append(item)
+                    lines.append(f"- {item.get('result', '')}")
+                else:
+                    err_item = {
+                        "symbol": s,
+                        "error": "timeout_or_error",
+                        "result": f"Timed out or failed fetching {s}.",
+                    }
+                    quotes.append(err_item)
+                    lines.append(f"- {err_item['result']}")
+            return {"quotes": quotes, "result": "\n".join(lines)}
+    
+        raw_sym = (req.symbol or "").strip().upper()
+        if not raw_sym:
+            return {"result": "Need a ticker or crypto symbol for that."}
+        try:
+            return await asyncio.wait_for(_fetch_single_quote(raw_sym), timeout=TIMEOUT_SEC + 1.0)
+        except asyncio.TimeoutError:
+            return {"symbol": raw_sym, "error": "timeout", "result": f"Quote lookup for {raw_sym} timed out."}
+    return await _run_with_budget(_impl(req), FAST_ROUTE_TIMEOUT_SEC, 'get_quote', {"error": "timeout", "result": "Quote lookup timed out."})
 
 @app.post("/tools/log_call")
 async def log_call(
     req: LogCallRequest, x_api_key: Optional[str] = Header(default=None)
 ) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
-    raw_mins = req.minutes if req.minutes is not None else (req.duration_minutes or 0.0)
-    mins = max(0.0, float(raw_mins))
-    tracker_usage = _normalize_tracker_usage(tracker_add_minutes(mins))
-    usage = _load_usage()
-    usage["total_calls"] = int(usage["total_calls"]) + 1
-    usage["total_minutes"] = tracker_usage["used_minutes"]
-    usage["last_call_at"] = _now_local().isoformat()
-    _save_usage(usage)
-    return {
-        "status": "logged",
-        "minutes": round(mins, 2),
-        "usage": {**usage, **tracker_usage},
-        "result": (
-            f"Logged {mins:.2f} min. Used {tracker_usage['used_minutes']} of "
-            f"{tracker_usage['limit_minutes']} min ({tracker_usage['remaining_minutes']} remaining)."
-        ),
-    }
+    async def _impl(req) -> Dict[str, Any]:
+        raw_mins = req.minutes if req.minutes is not None else (req.duration_minutes or 0.0)
+        mins = max(0.0, float(raw_mins))
+        tracker_usage = _normalize_tracker_usage(await asyncio.to_thread(tracker_add_minutes, mins))
+        usage = _load_usage()
+        usage["total_calls"] = int(usage["total_calls"]) + 1
+        usage["total_minutes"] = tracker_usage["used_minutes"]
+        usage["last_call_at"] = _now_local().isoformat()
+        _save_usage(usage)
+        return {
+            "status": "logged",
+            "minutes": round(mins, 2),
+            "usage": {**usage, **tracker_usage},
+            "result": (
+                f"Logged {mins:.2f} min. Used {tracker_usage['used_minutes']} of "
+                f"{tracker_usage['limit_minutes']} min ({tracker_usage['remaining_minutes']} remaining)."
+            ),
+        }
+    return await _run_with_budget(_impl(req), USAGE_ROUTE_TIMEOUT_SEC, 'log_call', {"status": "timeout", "result": "Call logging timed out."})
 
 
 @app.post("/tools/get_usage")
 async def get_usage(x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
-    tracker_usage = _normalize_tracker_usage(tracker_get_usage())
-    usage = _load_usage()
-    msg = (
-        f"For {tracker_usage['month']}, you have used {tracker_usage['used_minutes']} minutes "
-        f"with {tracker_usage['remaining_minutes']} minutes remaining "
-        f"(limit: {tracker_usage['limit_minutes']} minutes, total calls logged: {usage['total_calls']})."
-    )
-    return {"usage": {**usage, **tracker_usage}, "result": msg}
+    async def _impl() -> Dict[str, Any]:
+        tracker_usage = _normalize_tracker_usage(await asyncio.to_thread(tracker_get_usage))
+        usage = _load_usage()
+        msg = (
+            f"For {tracker_usage['month']}, you have used {tracker_usage['used_minutes']} minutes "
+            f"with {tracker_usage['remaining_minutes']} minutes remaining "
+            f"(limit: {tracker_usage['limit_minutes']} minutes, total calls logged: {usage['total_calls']})."
+        )
+        return {"usage": {**usage, **tracker_usage}, "result": msg}
+    return await _run_with_budget(_impl(), USAGE_ROUTE_TIMEOUT_SEC, 'get_usage', {"error": "timeout", "result": "Usage lookup timed out."})
 
 
 @app.post("/tools/read_emails")
@@ -1338,121 +1356,123 @@ async def get_weather(
     req: QueryRequest, x_api_key: Optional[str] = Header(default=None)
 ) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
-    loc = (req.location or req.query or "").strip()
-    if not loc:
-        msg = "Tell me which city or location you want the weather for."
-        return {"summary": msg, "result": msg}
-
-    geo = await _geocode_city(loc)
-    lat: Optional[float] = geo[0] if geo else None
-    lon: Optional[float] = geo[1] if geo else None
-
-    if lat is not None and lon is not None:
-        om = await _get_json(
-            "https://api.open-meteo.com/v1/forecast",
-            params={
-                "latitude": lat,
-                "longitude": lon,
-                "current": "temperature_2m,relative_humidity_2m,precipitation,rain,snowfall,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m",
-                "temperature_unit": "fahrenheit",
-                "wind_speed_unit": "mph",
-                "precipitation_unit": "inch",
-                "timezone": "auto",
-            },
-        )
-        if isinstance(om, dict) and isinstance(om.get("current"), dict):
-            cur = om["current"]
-            temp = cur.get("temperature_2m")
-            if temp is not None:
-                cond = WMO_WEATHER_CODES.get(int(cur.get("weather_code", 0)), "mixed conditions")
-                w_spd = cur.get("wind_speed_10m")
-                w_dir = _deg_to_compass(cur.get("wind_direction_10m"))
-                w_gst = cur.get("wind_gusts_10m")
-                precip = cur.get("precipitation", 0.0)
-                hum = cur.get("relative_humidity_2m")
+    async def _impl(req) -> Dict[str, Any]:
+        loc = (req.location or req.query or "").strip()
+        if not loc:
+            msg = "Tell me which city or location you want the weather for."
+            return {"summary": msg, "result": msg}
+    
+        geo = await _geocode_city(loc)
+        lat: Optional[float] = geo[0] if geo else None
+        lon: Optional[float] = geo[1] if geo else None
+    
+        if lat is not None and lon is not None:
+            om = await _get_json(
+                "https://api.open-meteo.com/v1/forecast",
+                params={
+                    "latitude": lat,
+                    "longitude": lon,
+                    "current": "temperature_2m,relative_humidity_2m,precipitation,rain,snowfall,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m",
+                    "temperature_unit": "fahrenheit",
+                    "wind_speed_unit": "mph",
+                    "precipitation_unit": "inch",
+                    "timezone": "auto",
+                },
+            )
+            if isinstance(om, dict) and isinstance(om.get("current"), dict):
+                cur = om["current"]
+                temp = cur.get("temperature_2m")
+                if temp is not None:
+                    cond = WMO_WEATHER_CODES.get(int(cur.get("weather_code", 0)), "mixed conditions")
+                    w_spd = cur.get("wind_speed_10m")
+                    w_dir = _deg_to_compass(cur.get("wind_direction_10m"))
+                    w_gst = cur.get("wind_gusts_10m")
+                    precip = cur.get("precipitation", 0.0)
+                    hum = cur.get("relative_humidity_2m")
+                    parts = [f"In {loc}, it's {round(float(temp))}°F and {cond}"]
+                    if w_spd is not None:
+                        wind_txt = f"wind {w_dir} at {round(float(w_spd))} mph" if w_dir else f"wind {round(float(w_spd))} mph"
+                        if w_gst is not None and float(w_gst) > float(w_spd) + 3:
+                            wind_txt += f" (gusts {round(float(w_gst))} mph)"
+                        parts.append(wind_txt)
+                    if precip is not None and float(precip) > 0:
+                        parts.append(f"precipitation {float(precip):.2f} in")
+                    else:
+                        parts.append("no precipitation")
+                    if hum is not None:
+                        parts.append(f"humidity {round(float(hum))}%")
+                    msg = ", ".join(parts) + "."
+                    return {"source": "Open-Meteo", "location": loc, "summary": msg, "result": msg}
+    
+        if lat is not None and lon is not None:
+            pts = await _get_json(f"https://api.weather.gov/points/{lat:.4f},{lon:.4f}")
+            hourly_url = ((pts or {}).get("properties") or {}).get("forecastHourly") if isinstance(pts, dict) else None
+            if hourly_url:
+                hr = await _get_json(hourly_url)
+                periods = ((hr or {}).get("properties") or {}).get("periods") or []
+                if periods:
+                    p0 = periods[0]
+                    temp = p0.get("temperature")
+                    unit = p0.get("temperatureUnit", "F")
+                    cond = p0.get("shortForecast", "")
+                    w_spd = p0.get("windSpeed", "")
+                    w_dir = p0.get("windDirection", "")
+                    pop = ((p0.get("probabilityOfPrecipitation") or {}).get("value"))
+                    parts = [f"In {loc}, it's {temp}°{unit} and {cond.lower()}"]
+                    if w_spd:
+                        parts.append(f"wind {w_dir} {w_spd}".strip())
+                    if pop is not None:
+                        parts.append(f"{pop}% chance of precipitation")
+                    msg = ", ".join(parts) + "."
+                    return {"source": "NWS", "location": loc, "summary": msg, "result": msg}
+    
+        wttr = await _get_json(f"https://wttr.in/{quote_plus(loc)}", params={"format": "j1"})
+        if isinstance(wttr, dict) and isinstance(wttr.get("current_condition"), list) and wttr["current_condition"]:
+            cc = wttr["current_condition"][0]
+            temp_f = cc.get("temp_F")
+            desc = ((cc.get("weatherDesc") or [{}])[0]).get("value", "")
+            w_mph = cc.get("windspeedMiles")
+            w_dir = cc.get("winddir16Point", "")
+            precip_in = cc.get("precipInches", "0")
+            if temp_f is not None:
+                parts = [f"In {loc}, it's {temp_f}°F and {desc.lower()}"]
+                if w_mph is not None:
+                    parts.append(f"wind {w_dir} at {w_mph} mph".strip())
+                if precip_in and float(precip_in) > 0:
+                    parts.append(f"precipitation {precip_in} in")
+                else:
+                    parts.append("no precipitation")
+                msg = ", ".join(parts) + "."
+                return {"source": "wttr.in", "location": loc, "summary": msg, "result": msg}
+    
+        if OPENWEATHER_API_KEY:
+            owm = await _get_json(
+                "https://api.openweathermap.org/data/2.5/weather",
+                params={"q": loc, "appid": OPENWEATHER_API_KEY, "units": "imperial"},
+            )
+            if isinstance(owm, dict) and isinstance(owm.get("main"), dict) and owm["main"].get("temp") is not None:
+                temp = owm["main"]["temp"]
+                hum = owm["main"].get("humidity")
+                cond = ((owm.get("weather") or [{}])[0]).get("description", "")
+                wind = owm.get("wind") or {}
+                w_spd = wind.get("speed")
+                w_dir = _deg_to_compass(wind.get("deg"))
+                rain = (owm.get("rain") or {}).get("1h")
                 parts = [f"In {loc}, it's {round(float(temp))}°F and {cond}"]
                 if w_spd is not None:
-                    wind_txt = f"wind {w_dir} at {round(float(w_spd))} mph" if w_dir else f"wind {round(float(w_spd))} mph"
-                    if w_gst is not None and float(w_gst) > float(w_spd) + 3:
-                        wind_txt += f" (gusts {round(float(w_gst))} mph)"
-                    parts.append(wind_txt)
-                if precip is not None and float(precip) > 0:
-                    parts.append(f"precipitation {float(precip):.2f} in")
+                    parts.append(f"wind {w_dir} at {round(float(w_spd))} mph".strip())
+                if rain:
+                    parts.append(f"rain {rain} mm/h")
                 else:
                     parts.append("no precipitation")
                 if hum is not None:
-                    parts.append(f"humidity {round(float(hum))}%")
+                    parts.append(f"humidity {hum}%")
                 msg = ", ".join(parts) + "."
-                return {"source": "Open-Meteo", "location": loc, "summary": msg, "result": msg}
-
-    if lat is not None and lon is not None:
-        pts = await _get_json(f"https://api.weather.gov/points/{lat:.4f},{lon:.4f}")
-        hourly_url = ((pts or {}).get("properties") or {}).get("forecastHourly") if isinstance(pts, dict) else None
-        if hourly_url:
-            hr = await _get_json(hourly_url)
-            periods = ((hr or {}).get("properties") or {}).get("periods") or []
-            if periods:
-                p0 = periods[0]
-                temp = p0.get("temperature")
-                unit = p0.get("temperatureUnit", "F")
-                cond = p0.get("shortForecast", "")
-                w_spd = p0.get("windSpeed", "")
-                w_dir = p0.get("windDirection", "")
-                pop = ((p0.get("probabilityOfPrecipitation") or {}).get("value"))
-                parts = [f"In {loc}, it's {temp}°{unit} and {cond.lower()}"]
-                if w_spd:
-                    parts.append(f"wind {w_dir} {w_spd}".strip())
-                if pop is not None:
-                    parts.append(f"{pop}% chance of precipitation")
-                msg = ", ".join(parts) + "."
-                return {"source": "NWS", "location": loc, "summary": msg, "result": msg}
-
-    wttr = await _get_json(f"https://wttr.in/{quote_plus(loc)}", params={"format": "j1"})
-    if isinstance(wttr, dict) and isinstance(wttr.get("current_condition"), list) and wttr["current_condition"]:
-        cc = wttr["current_condition"][0]
-        temp_f = cc.get("temp_F")
-        desc = ((cc.get("weatherDesc") or [{}])[0]).get("value", "")
-        w_mph = cc.get("windspeedMiles")
-        w_dir = cc.get("winddir16Point", "")
-        precip_in = cc.get("precipInches", "0")
-        if temp_f is not None:
-            parts = [f"In {loc}, it's {temp_f}°F and {desc.lower()}"]
-            if w_mph is not None:
-                parts.append(f"wind {w_dir} at {w_mph} mph".strip())
-            if precip_in and float(precip_in) > 0:
-                parts.append(f"precipitation {precip_in} in")
-            else:
-                parts.append("no precipitation")
-            msg = ", ".join(parts) + "."
-            return {"source": "wttr.in", "location": loc, "summary": msg, "result": msg}
-
-    if OPENWEATHER_API_KEY:
-        owm = await _get_json(
-            "https://api.openweathermap.org/data/2.5/weather",
-            params={"q": loc, "appid": OPENWEATHER_API_KEY, "units": "imperial"},
-        )
-        if isinstance(owm, dict) and isinstance(owm.get("main"), dict) and owm["main"].get("temp") is not None:
-            temp = owm["main"]["temp"]
-            hum = owm["main"].get("humidity")
-            cond = ((owm.get("weather") or [{}])[0]).get("description", "")
-            wind = owm.get("wind") or {}
-            w_spd = wind.get("speed")
-            w_dir = _deg_to_compass(wind.get("deg"))
-            rain = (owm.get("rain") or {}).get("1h")
-            parts = [f"In {loc}, it's {round(float(temp))}°F and {cond}"]
-            if w_spd is not None:
-                parts.append(f"wind {w_dir} at {round(float(w_spd))} mph".strip())
-            if rain:
-                parts.append(f"rain {rain} mm/h")
-            else:
-                parts.append("no precipitation")
-            if hum is not None:
-                parts.append(f"humidity {hum}%")
-            msg = ", ".join(parts) + "."
-            return {"source": "OpenWeatherMap", "location": loc, "summary": msg, "result": msg}
-
-    msg = f"Couldn't pull current weather for {loc} right now."
-    return {"location": loc, "summary": msg, "result": msg}
+                return {"source": "OpenWeatherMap", "location": loc, "summary": msg, "result": msg}
+    
+        msg = f"Couldn't pull current weather for {loc} right now."
+        return {"location": loc, "summary": msg, "result": msg}
+    return await _run_with_budget(_impl(req), FAST_ROUTE_TIMEOUT_SEC, 'get_weather', {"summary": "Weather lookup timed out.", "result": "Weather lookup timed out."})
 
 
 CITY_TIMEZONES: Dict[str, str] = {
@@ -1499,22 +1519,24 @@ async def get_time(
     req: QueryRequest, x_api_key: Optional[str] = Header(default=None)
 ) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
-    target = req.tz_name or req.location or req.query
-    tz_id, tz = resolve_timezone(target)
-    now = datetime.now(tz)
-    summary = (
-        f"It is {now.strftime('%I:%M %p')} on {now.strftime('%A, %B %d, %Y')} in California."
-        if tz_id == "America/Los_Angeles"
-        else f"It is {now.strftime('%I:%M %p')} on {now.strftime('%A, %B %d, %Y')} ({tz_id})."
-    )
-    return {
-        "timezone": tz_id,
-        "date": now.strftime("%A, %B %d, %Y"),
-        "time": now.strftime("%I:%M:%S %p"),
-        "iso": now.isoformat(),
-        "summary": summary,
-        "result": summary,
-    }
+    async def _impl(req) -> Dict[str, Any]:
+        target = req.tz_name or req.location or req.query
+        tz_id, tz = resolve_timezone(target)
+        now = datetime.now(tz)
+        summary = (
+            f"It is {now.strftime('%I:%M %p')} on {now.strftime('%A, %B %d, %Y')} in California."
+            if tz_id == "America/Los_Angeles"
+            else f"It is {now.strftime('%I:%M %p')} on {now.strftime('%A, %B %d, %Y')} ({tz_id})."
+        )
+        return {
+            "timezone": tz_id,
+            "date": now.strftime("%A, %B %d, %Y"),
+            "time": now.strftime("%I:%M:%S %p"),
+            "iso": now.isoformat(),
+            "summary": summary,
+            "result": summary,
+        }
+    return await _run_with_budget(_impl(req), FAST_ROUTE_TIMEOUT_SEC, 'get_time', {"summary": "Time lookup timed out.", "result": "Time lookup timed out."})
 
 
 LENGTH_TO_METERS = {
@@ -1567,21 +1589,23 @@ async def convert_units(
     req: QueryRequest, x_api_key: Optional[str] = Header(default=None)
 ) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
-    val, u_from, u_to = req.value, req.from_unit, req.to_unit
-    if val is None or not u_from or not u_to:
-        m = re.search(r"(-?\d+(?:\.\d+)?)\s*([a-zA-Z/°]+)\s+(?:to|in)\s+([a-zA-Z/°]+)", req.query or "")
-        if m:
-            val, u_from, u_to = float(m.group(1)), m.group(2), m.group(3)
-    if val is None or not u_from or not u_to:
-        msg = "Need the number and both units to convert."
-        return {"error": msg, "summary": msg, "result": msg}
-    converted = _convert_units(val, u_from, u_to)
-    if converted is None:
-        msg = f"Can't convert {u_from} to {u_to} directly."
-        return {"error": msg, "summary": msg, "result": msg}
-    rounded = round(converted, 4)
-    summary = f"{val} {u_from} is {rounded} {u_to}."
-    return {"value": val, "from_unit": u_from, "to_unit": u_to, "result": summary, "converted": rounded, "summary": summary}
+    async def _impl(req) -> Dict[str, Any]:
+        val, u_from, u_to = req.value, req.from_unit, req.to_unit
+        if val is None or not u_from or not u_to:
+            m = re.search(r"(-?\d+(?:\.\d+)?)\s*([a-zA-Z/°]+)\s+(?:to|in)\s+([a-zA-Z/°]+)", req.query or "")
+            if m:
+                val, u_from, u_to = float(m.group(1)), m.group(2), m.group(3)
+        if val is None or not u_from or not u_to:
+            msg = "Need the number and both units to convert."
+            return {"error": msg, "summary": msg, "result": msg}
+        converted = _convert_units(val, u_from, u_to)
+        if converted is None:
+            msg = f"Can't convert {u_from} to {u_to} directly."
+            return {"error": msg, "summary": msg, "result": msg}
+        rounded = round(converted, 4)
+        summary = f"{val} {u_from} is {rounded} {u_to}."
+        return {"value": val, "from_unit": u_from, "to_unit": u_to, "result": summary, "converted": rounded, "summary": summary}
+    return await _run_with_budget(_impl(req), FAST_ROUTE_TIMEOUT_SEC, 'convert_units', {"summary": "Unit conversion timed out.", "result": "Unit conversion timed out."})
 
 
 async def _search_tavily(query: str, limit: int) -> List[Dict[str, str]]:
@@ -1724,13 +1748,15 @@ async def web_search(
     req: QueryRequest, x_api_key: Optional[str] = Header(default=None)
 ) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
-    results = await search_chain(req.query)
-    if not results:
-        msg = f"Nothing came back for '{req.query}'."
-        return {"results": [], "summary": msg, "result": msg}
-    lines = [f"- {r['title']}: {r['snippet']}" for r in results[:3]]
-    summary = "\n".join(lines)
-    return {"results": results, "source": results[0]["source"], "summary": summary, "result": summary}
+    async def _impl(req) -> Dict[str, Any]:
+        results = await search_chain(req.query)
+        if not results:
+            msg = f"Nothing came back for '{req.query}'."
+            return {"results": [], "summary": msg, "result": msg}
+        lines = [f"- {r['title']}: {r['snippet']}" for r in results[:3]]
+        summary = "\n".join(lines)
+        return {"results": results, "source": results[0]["source"], "summary": summary, "result": summary}
+    return await _run_with_budget(_impl(req), RESEARCH_ROUTE_TIMEOUT_SEC, 'web_search', {"results": [], "summary": "Web search timed out.", "result": "Web search timed out."})
 
 
 OPEN_ACCESS_DOMAINS = (
@@ -1763,43 +1789,45 @@ async def read_article(
     req: QueryRequest, x_api_key: Optional[str] = Header(default=None)
 ) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
-    target_url = (req.url or "").strip()
-    query = (req.query or "").strip()
-    if not target_url and query:
-        if query.startswith("http://") or query.startswith("https://"):
-            target_url = query
-        else:
-            hits = await search_chain(query, limit=4)
-            for h in hits:
-                u = (h.get("url") or "").strip()
-                if u and any(d in u.lower() for d in OPEN_ACCESS_DOMAINS):
-                    target_url = u
-                    break
-            if not target_url and hits and hits[0].get("url"):
-                target_url = hits[0]["url"]
-    if not target_url:
-        msg = "I need the article URL or headline to read the full story."
-        return {"summary": msg, "result": msg}
-
-    if FIRECRAWL_API_KEY:
-        fc = await _post_json("https://api.firecrawl.dev/v1/scrape", {"url": target_url, "formats": ["markdown"], "onlyMainContent": True}, headers={"Authorization": f"Bearer {FIRECRAWL_API_KEY}"}, timeout=ARTICLE_TIMEOUT_SEC)
-        if isinstance(fc, dict):
-            md = ((fc.get("data") or {}).get("markdown") or "").strip()[:3500]
-            if not _is_likely_paywall_or_thin(md):
-                return {"url": target_url, "source": "firecrawl", "content": md, "result": md}
-
-    html = await _get_text(target_url, headers=BROWSER_HEADERS, timeout=ARTICLE_TIMEOUT_SEC)
-    if html:
-        extracted = _extract_article_text(html, max_chars=3500)
-        if not _is_likely_paywall_or_thin(extracted):
-            return {"url": target_url, "source": "direct_html", "content": extracted, "result": extracted}
-
-    jina_text = await _fetch_jina_reader(target_url)
-    if not _is_likely_paywall_or_thin(jina_text):
-        return {"url": target_url, "source": "jina_reader", "content": jina_text, "result": jina_text}
-
-    msg = "That article is blocked or behind a paywall, so I couldn't pull the full text right now."
-    return {"url": target_url, "source": "blocked", "content": "", "result": msg}
+    async def _impl(req) -> Dict[str, Any]:
+        target_url = (req.url or "").strip()
+        query = (req.query or "").strip()
+        if not target_url and query:
+            if query.startswith("http://") or query.startswith("https://"):
+                target_url = query
+            else:
+                hits = await search_chain(query, limit=4)
+                for h in hits:
+                    u = (h.get("url") or "").strip()
+                    if u and any(d in u.lower() for d in OPEN_ACCESS_DOMAINS):
+                        target_url = u
+                        break
+                if not target_url and hits and hits[0].get("url"):
+                    target_url = hits[0]["url"]
+        if not target_url:
+            msg = "I need the article URL or headline to read the full story."
+            return {"summary": msg, "result": msg}
+    
+        if FIRECRAWL_API_KEY:
+            fc = await _post_json("https://api.firecrawl.dev/v1/scrape", {"url": target_url, "formats": ["markdown"], "onlyMainContent": True}, headers={"Authorization": f"Bearer {FIRECRAWL_API_KEY}"}, timeout=ARTICLE_TIMEOUT_SEC)
+            if isinstance(fc, dict):
+                md = ((fc.get("data") or {}).get("markdown") or "").strip()[:3500]
+                if not _is_likely_paywall_or_thin(md):
+                    return {"url": target_url, "source": "firecrawl", "content": md, "result": md}
+    
+        html = await _get_text(target_url, headers=BROWSER_HEADERS, timeout=ARTICLE_TIMEOUT_SEC)
+        if html:
+            extracted = _extract_article_text(html, max_chars=3500)
+            if not _is_likely_paywall_or_thin(extracted):
+                return {"url": target_url, "source": "direct_html", "content": extracted, "result": extracted}
+    
+        jina_text = await _fetch_jina_reader(target_url)
+        if not _is_likely_paywall_or_thin(jina_text):
+            return {"url": target_url, "source": "jina_reader", "content": jina_text, "result": jina_text}
+    
+        msg = "That article is blocked or behind a paywall, so I couldn't pull the full text right now."
+        return {"url": target_url, "source": "blocked", "content": "", "result": msg}
+    return await _run_with_budget(_impl(req), RESEARCH_ROUTE_TIMEOUT_SEC, 'read_article', {"source": "timeout", "content": "", "result": "Reading that article timed out."})
 
 
 MARKET_NEWS_FEEDS = [
@@ -1931,104 +1959,106 @@ async def get_news(
     req: QueryRequest, x_api_key: Optional[str] = Header(default=None)
 ) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
-    q = (req.query or "").strip()
-    ql = q.lower()
-    cat = (req.category or "").strip().lower()
-    loc = (req.location or "").strip()
-
-    if any(k in ql for k in ("schedule", "itinerary")) and any(k in ql for k in ("trump", "president", "potus", "white house")):
-        sched = await _fetch_potus_schedule(q)
-        if sched:
-            return sched
-
-    if any(k in ql for k in ("federal reserve", "fomc", "powell", "interest rate", "rate cut", "rate hike", "central bank", "fed ")):
-        src_name, items = await _fetch_feeds_merged(FED_NEWS_FEEDS, per_feed=3, total_limit=6)
-        if items:
-            summary = "\n".join(f"- {i['title']} [{i.get('source', '')}] ({i['link']})" for i in items)
-            return {"category": "fed", "source": src_name, "items": items, "summary": summary, "result": summary}
-
-    if not cat:
-        if any(k in ql for k in ("spacex", "starship", "nasa", "rocket", "launch", "orbit", "space")):
-            cat = "space"
-        elif any(k in ql for k in ("stock", "stocks", "ticker", "market", "wall street", "nasdaq", "dow", "s&p", "earnings", "fed", "inflation", "treasury", "yield", "bond", "finance", "tesla", "metals company", "tsla", "tmc", "nvidia", "nvda")):
-            cat = "markets"
-        elif loc or any(k in ql for k in ("salina", "lykens", "local news", "city council", "mayor")):
-            cat = "local"
-        elif any(k in ql for k in ("trump", "biden", "congress", "senate", "house", "election", "democrat", "republican", "gop", "maga", "white house", "politics", "supreme court")):
-            cat = "politics"
-        else:
-            cat = "general"
-
-    if cat == "markets" and q:
-        sym = await _resolve_ticker(q)
-        if sym:
-            yf_url = f"https://feeds.finance.yahoo.com/rss/2.0/headline?s={quote_plus(sym)}&region=US&lang=en-US"
-            gn_stock_q = f"{sym} stock (site:cnbc.com OR site:marketwatch.com OR site:finance.yahoo.com OR site:seekingalpha.com OR site:benzinga.com)"
-            gn_url = f"https://news.google.com/rss/search?q={quote_plus(gn_stock_q)}&hl=en-US&gl=US&ceid=US:en"
-            yf_xml, gn_xml = await asyncio.gather(_get_text(yf_url, timeout=FEED_TIMEOUT_SEC), _get_text(gn_url, timeout=FEED_TIMEOUT_SEC))
-            yf_items = _parse_rss_items(yf_xml or "", limit=4)
-            gn_items = _parse_rss_items(gn_xml or "", limit=3)
-            combined = yf_items + [i for i in gn_items if i["title"] not in {x["title"] for x in yf_items}]
-            if combined:
-                summary = "\n".join(f"- {i['title']} ({i['link']})" for i in combined[:6])
-                return {"category": "markets", "symbol": sym, "source": f"Yahoo Finance & Stock News ({sym})", "items": combined[:6], "summary": summary, "result": summary}
-
-    if cat == "markets" and FINNHUB_API_KEY:
-        fin_news = await _get_json("https://finnhub.io/api/v1/news", params={"category": "general", "token": FINNHUB_API_KEY})
-        if isinstance(fin_news, list) and fin_news:
-            items = [{"title": n.get("headline", ""), "summary": _clean_html(n.get("summary", ""))[:220], "published": _format_ts(n.get("datetime")), "link": n.get("url", "")} for n in fin_news[:5] if n.get("headline")]
+    async def _impl(req) -> Dict[str, Any]:
+        q = (req.query or "").strip()
+        ql = q.lower()
+        cat = (req.category or "").strip().lower()
+        loc = (req.location or "").strip()
+    
+        if any(k in ql for k in ("schedule", "itinerary")) and any(k in ql for k in ("trump", "president", "potus", "white house")):
+            sched = await _fetch_potus_schedule(q)
+            if sched:
+                return sched
+    
+        if any(k in ql for k in ("federal reserve", "fomc", "powell", "interest rate", "rate cut", "rate hike", "central bank", "fed ")):
+            src_name, items = await _fetch_feeds_merged(FED_NEWS_FEEDS, per_feed=3, total_limit=6)
+            if items:
+                summary = "\n".join(f"- {i['title']} [{i.get('source', '')}] ({i['link']})" for i in items)
+                return {"category": "fed", "source": src_name, "items": items, "summary": summary, "result": summary}
+    
+        if not cat:
+            if any(k in ql for k in ("spacex", "starship", "nasa", "rocket", "launch", "orbit", "space")):
+                cat = "space"
+            elif any(k in ql for k in ("stock", "stocks", "ticker", "market", "wall street", "nasdaq", "dow", "s&p", "earnings", "fed", "inflation", "treasury", "yield", "bond", "finance", "tesla", "metals company", "tsla", "tmc", "nvidia", "nvda")):
+                cat = "markets"
+            elif loc or any(k in ql for k in ("salina", "lykens", "local news", "city council", "mayor")):
+                cat = "local"
+            elif any(k in ql for k in ("trump", "biden", "congress", "senate", "house", "election", "democrat", "republican", "gop", "maga", "white house", "politics", "supreme court")):
+                cat = "politics"
+            else:
+                cat = "general"
+    
+        if cat == "markets" and q:
+            sym = await _resolve_ticker(q)
+            if sym:
+                yf_url = f"https://feeds.finance.yahoo.com/rss/2.0/headline?s={quote_plus(sym)}&region=US&lang=en-US"
+                gn_stock_q = f"{sym} stock (site:cnbc.com OR site:marketwatch.com OR site:finance.yahoo.com OR site:seekingalpha.com OR site:benzinga.com)"
+                gn_url = f"https://news.google.com/rss/search?q={quote_plus(gn_stock_q)}&hl=en-US&gl=US&ceid=US:en"
+                yf_xml, gn_xml = await asyncio.gather(_get_text(yf_url, timeout=FEED_TIMEOUT_SEC), _get_text(gn_url, timeout=FEED_TIMEOUT_SEC))
+                yf_items = _parse_rss_items(yf_xml or "", limit=4)
+                gn_items = _parse_rss_items(gn_xml or "", limit=3)
+                combined = yf_items + [i for i in gn_items if i["title"] not in {x["title"] for x in yf_items}]
+                if combined:
+                    summary = "\n".join(f"- {i['title']} ({i['link']})" for i in combined[:6])
+                    return {"category": "markets", "symbol": sym, "source": f"Yahoo Finance & Stock News ({sym})", "items": combined[:6], "summary": summary, "result": summary}
+    
+        if cat == "markets" and FINNHUB_API_KEY:
+            fin_news = await _get_json("https://finnhub.io/api/v1/news", params={"category": "general", "token": FINNHUB_API_KEY})
+            if isinstance(fin_news, list) and fin_news:
+                items = [{"title": n.get("headline", ""), "summary": _clean_html(n.get("summary", ""))[:220], "published": _format_ts(n.get("datetime")), "link": n.get("url", "")} for n in fin_news[:5] if n.get("headline")]
+                if items:
+                    summary = "\n".join(f"- {i['title']} ({i['link']})" for i in items)
+                    return {"category": "markets", "source": "Finnhub", "items": items, "summary": summary, "result": summary}
+    
+        if cat == "markets":
+            src_name, items = await _fetch_feeds_merged(MARKET_NEWS_FEEDS, per_feed=2, total_limit=6)
+            if items:
+                summary = "\n".join(f"- {i['title']} [{i.get('source', '')}] ({i['link']})" for i in items)
+                return {"category": "markets", "source": src_name, "items": items, "summary": summary, "result": summary}
+    
+        if cat == "space":
+            src_name, items = await _fetch_feeds_merged(SPACE_NEWS_FEEDS, per_feed=3, total_limit=5)
             if items:
                 summary = "\n".join(f"- {i['title']} ({i['link']})" for i in items)
-                return {"category": "markets", "source": "Finnhub", "items": items, "summary": summary, "result": summary}
-
-    if cat == "markets":
-        src_name, items = await _fetch_feeds_merged(MARKET_NEWS_FEEDS, per_feed=2, total_limit=6)
-        if items:
-            summary = "\n".join(f"- {i['title']} [{i.get('source', '')}] ({i['link']})" for i in items)
-            return {"category": "markets", "source": src_name, "items": items, "summary": summary, "result": summary}
-
-    if cat == "space":
-        src_name, items = await _fetch_feeds_merged(SPACE_NEWS_FEEDS, per_feed=3, total_limit=5)
-        if items:
-            summary = "\n".join(f"- {i['title']} ({i['link']})" for i in items)
-            return {"category": "space", "source": src_name, "items": items, "summary": summary, "result": summary}
-
-    if cat == "local":
-        local_q = loc or q or "local news"
-        gn_url = f"https://news.google.com/rss/search?q={quote_plus(local_q)}&hl=en-US&gl=US&ceid=US:en"
-        xml_text = await _get_text(gn_url, timeout=FEED_TIMEOUT_SEC)
-        items = _parse_rss_items(xml_text or "", limit=5)
-        if items:
-            summary = "\n".join(f"- {i['title']} ({i['link']})" for i in items)
-            return {"category": "local", "location": local_q, "source": "Google News RSS", "items": items, "summary": summary, "result": summary}
-
-    if cat == "politics":
-        if q:
-            site_q = f"{q} (site:npr.org OR site:politico.com OR site:axios.com OR site:theguardian.com OR site:propublica.org OR site:foxnews.com)"
-            gn_url = f"https://news.google.com/rss/search?q={quote_plus(site_q)}&hl=en-US&gl=US&ceid=US:en"
+                return {"category": "space", "source": src_name, "items": items, "summary": summary, "result": summary}
+    
+        if cat == "local":
+            local_q = loc or q or "local news"
+            gn_url = f"https://news.google.com/rss/search?q={quote_plus(local_q)}&hl=en-US&gl=US&ceid=US:en"
             xml_text = await _get_text(gn_url, timeout=FEED_TIMEOUT_SEC)
-            q_items = _parse_rss_items(xml_text or "", limit=5)
-            if q_items:
-                summary = "\n".join(f"- {i['title']} ({i['link']})" for i in q_items)
-                return {"category": "politics", "source": "Google News RSS", "items": q_items, "summary": summary, "result": summary}
-
-        src_name, items = await _fetch_feeds_merged(POLITICS_NEWS_FEEDS, per_feed=2, total_limit=6)
+            items = _parse_rss_items(xml_text or "", limit=5)
+            if items:
+                summary = "\n".join(f"- {i['title']} ({i['link']})" for i in items)
+                return {"category": "local", "location": local_q, "source": "Google News RSS", "items": items, "summary": summary, "result": summary}
+    
+        if cat == "politics":
+            if q:
+                site_q = f"{q} (site:npr.org OR site:politico.com OR site:axios.com OR site:theguardian.com OR site:propublica.org OR site:foxnews.com)"
+                gn_url = f"https://news.google.com/rss/search?q={quote_plus(site_q)}&hl=en-US&gl=US&ceid=US:en"
+                xml_text = await _get_text(gn_url, timeout=FEED_TIMEOUT_SEC)
+                q_items = _parse_rss_items(xml_text or "", limit=5)
+                if q_items:
+                    summary = "\n".join(f"- {i['title']} ({i['link']})" for i in q_items)
+                    return {"category": "politics", "source": "Google News RSS", "items": q_items, "summary": summary, "result": summary}
+    
+            src_name, items = await _fetch_feeds_merged(POLITICS_NEWS_FEEDS, per_feed=2, total_limit=6)
+            if items:
+                summary = "\n".join(f"- {i['title']} [{i.get('source', '')}] ({i['link']})" for i in items)
+                return {"category": "politics", "source": src_name, "items": items, "summary": summary, "result": summary}
+    
+        src_name, items = await _fetch_feeds_merged(GENERAL_NEWS_FEEDS, per_feed=2, total_limit=6)
         if items:
             summary = "\n".join(f"- {i['title']} [{i.get('source', '')}] ({i['link']})" for i in items)
-            return {"category": "politics", "source": src_name, "items": items, "summary": summary, "result": summary}
-
-    src_name, items = await _fetch_feeds_merged(GENERAL_NEWS_FEEDS, per_feed=2, total_limit=6)
-    if items:
-        summary = "\n".join(f"- {i['title']} [{i.get('source', '')}] ({i['link']})" for i in items)
-        return {"category": cat, "source": src_name, "items": items, "summary": summary, "result": summary}
-
-    fb = await search_chain(f"{q or 'latest news'} news headlines", limit=4)
-    if fb:
-        summary = "\n".join(f"- {r['title']}: {r['snippet']} ({r['url']})" for r in fb)
-        return {"category": cat, "source": fb[0]["source"], "items": fb, "summary": summary, "result": summary}
-
-    msg = "Couldn't pull fresh headlines right now."
-    return {"category": cat, "items": [], "summary": msg, "result": msg}
+            return {"category": cat, "source": src_name, "items": items, "summary": summary, "result": summary}
+    
+        fb = await search_chain(f"{q or 'latest news'} news headlines", limit=4)
+        if fb:
+            summary = "\n".join(f"- {r['title']}: {r['snippet']} ({r['url']})" for r in fb)
+            return {"category": cat, "source": fb[0]["source"], "items": fb, "summary": summary, "result": summary}
+    
+        msg = "Couldn't pull fresh headlines right now."
+        return {"category": cat, "items": [], "summary": msg, "result": msg}
+    return await _run_with_budget(_impl(req), RESEARCH_ROUTE_TIMEOUT_SEC, 'get_news', {"items": [], "summary": "News lookup timed out.", "result": "News lookup timed out."})
 
 
 ESPN_LEAGUES: Dict[str, Tuple[str, str]] = {
@@ -2226,132 +2256,134 @@ async def get_sports_scores(
     req: QueryRequest, x_api_key: Optional[str] = Header(default=None)
 ) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
-    raw = (req.league or "").strip().lower()
-    q_low = (req.query or req.league or "").strip().lower()
-    now_local = _now_local(req.tz_name)
-    intent = _detect_sports_intent(q_low)
-
-    team_match: Optional[Tuple[str, str, str]] = None
-    for alias, info in TEAM_ALIASES.items():
-        if alias in q_low:
-            team_match = info
-            break
-
-    if team_match:
-        team_name, sport, league = team_match
-    else:
-        sport_path = next((val for key, val in ESPN_LEAGUES.items() if key in raw or key in q_low), ("football", "nfl"))
-        sport, league = sport_path
-        team_name = ""
-
-    cache_key = f"{sport}:{league}:{team_name}:{intent}:{q_low}:{now_local.strftime('%Y-%m-%d')}"
-    cached = _SPORTS_CACHE.get(cache_key)
-    if cached and (time.monotonic() - cached[0]) < _SPORTS_CACHE_TTL_SEC:
-        return {"league": league, "source": "cache", "summary": cached[1], "result": cached[1]}
-
-    if team_name:
-        events = await _fetch_espn_team_schedule(sport, league, team_name)
-        parsed = [_format_espn_event(ev, req.tz_name) for ev in events]
-
-        target_date = None
-        if intent == "today":
-            target_date = now_local.date()
-        elif intent == "yesterday":
-            target_date = (now_local - timedelta(days=1)).date()
-        elif intent == "tomorrow":
-            target_date = (now_local + timedelta(days=1)).date()
-        elif intent.startswith("weekday:"):
-            wd_idx = WEEKDAY_MAP[intent.split(":", 1)[1]]
-            days_ahead = (wd_idx - now_local.weekday()) % 7
-            target_date = (now_local + timedelta(days=days_ahead)).date()
-
-        if target_date is not None:
-            dated = [txt for txt, dt_local, _ in parsed if dt_local and dt_local.date() == target_date]
-            if dated:
-                result = " | ".join(dated[:2])
+    async def _impl(req) -> Dict[str, Any]:
+        raw = (req.league or "").strip().lower()
+        q_low = (req.query or req.league or "").strip().lower()
+        now_local = _now_local(req.tz_name)
+        intent = _detect_sports_intent(q_low)
+    
+        team_match: Optional[Tuple[str, str, str]] = None
+        for alias, info in TEAM_ALIASES.items():
+            if alias in q_low:
+                team_match = info
+                break
+    
+        if team_match:
+            team_name, sport, league = team_match
+        else:
+            sport_path = next((val for key, val in ESPN_LEAGUES.items() if key in raw or key in q_low), ("football", "nfl"))
+            sport, league = sport_path
+            team_name = ""
+    
+        cache_key = f"{sport}:{league}:{team_name}:{intent}:{q_low}:{now_local.strftime('%Y-%m-%d')}"
+        cached = _SPORTS_CACHE.get(cache_key)
+        if cached and (time.monotonic() - cached[0]) < _SPORTS_CACHE_TTL_SEC:
+            return {"league": league, "source": "cache", "summary": cached[1], "result": cached[1]}
+    
+        if team_name:
+            events = await _fetch_espn_team_schedule(sport, league, team_name)
+            parsed = [_format_espn_event(ev, req.tz_name) for ev in events]
+    
+            target_date = None
+            if intent == "today":
+                target_date = now_local.date()
+            elif intent == "yesterday":
+                target_date = (now_local - timedelta(days=1)).date()
+            elif intent == "tomorrow":
+                target_date = (now_local + timedelta(days=1)).date()
+            elif intent.startswith("weekday:"):
+                wd_idx = WEEKDAY_MAP[intent.split(":", 1)[1]]
+                days_ahead = (wd_idx - now_local.weekday()) % 7
+                target_date = (now_local + timedelta(days=days_ahead)).date()
+    
+            if target_date is not None:
+                dated = [txt for txt, dt_local, _ in parsed if dt_local and dt_local.date() == target_date]
+                if dated:
+                    result = " | ".join(dated[:2])
+                    _ttl_cache_set(_SPORTS_CACHE, cache_key, (time.monotonic(), result), _SPORTS_CACHE_MAX)
+                    return {"league": league, "source": "ESPN", "summary": result, "result": result}
+                upcoming_after = [(dt_local, txt) for txt, dt_local, tag in parsed if dt_local and tag == "UPCOMING" and dt_local >= now_local]
+                upcoming_after.sort(key=lambda x: x[0])
+                hint = f" Next game: {upcoming_after[0][1]}" if upcoming_after else ""
+                result = f"No {team_name} game on {target_date.strftime('%A, %b %d')}.{hint}"
                 _ttl_cache_set(_SPORTS_CACHE, cache_key, (time.monotonic(), result), _SPORTS_CACHE_MAX)
                 return {"league": league, "source": "ESPN", "summary": result, "result": result}
-            upcoming_after = [(dt_local, txt) for txt, dt_local, tag in parsed if dt_local and tag == "UPCOMING" and dt_local >= now_local]
-            upcoming_after.sort(key=lambda x: x[0])
-            hint = f" Next game: {upcoming_after[0][1]}" if upcoming_after else ""
-            result = f"No {team_name} game on {target_date.strftime('%A, %b %d')}.{hint}"
-            _ttl_cache_set(_SPORTS_CACHE, cache_key, (time.monotonic(), result), _SPORTS_CACHE_MAX)
-            return {"league": league, "source": "ESPN", "summary": result, "result": result}
-
-        if intent == "next_game":
-            upcoming_after = [(dt_local, txt) for txt, dt_local, tag in parsed if dt_local and tag == "UPCOMING" and dt_local >= now_local - timedelta(hours=4)]
-            upcoming_after.sort(key=lambda x: x[0])
-            if upcoming_after:
-                result = upcoming_after[0][1]
+    
+            if intent == "next_game":
+                upcoming_after = [(dt_local, txt) for txt, dt_local, tag in parsed if dt_local and tag == "UPCOMING" and dt_local >= now_local - timedelta(hours=4)]
+                upcoming_after.sort(key=lambda x: x[0])
+                if upcoming_after:
+                    result = upcoming_after[0][1]
+                    _ttl_cache_set(_SPORTS_CACHE, cache_key, (time.monotonic(), result), _SPORTS_CACHE_MAX)
+                    return {"league": league, "source": "ESPN", "summary": result, "result": result}
+    
+            past = [(dt_local, txt) for txt, dt_local, tag in parsed if dt_local and tag == "FINAL"]
+            past.sort(key=lambda x: x[0], reverse=True)
+            if intent == "last_week":
+                recent = [txt for dt_local, txt in past if dt_local >= now_local - timedelta(days=10)]
+                if recent:
+                    result = " | ".join(recent[:2])
+                    _ttl_cache_set(_SPORTS_CACHE, cache_key, (time.monotonic(), result), _SPORTS_CACHE_MAX)
+                    return {"league": league, "source": "ESPN", "summary": result, "result": result}
+            if past:
+                result = past[0][1]
                 _ttl_cache_set(_SPORTS_CACHE, cache_key, (time.monotonic(), result), _SPORTS_CACHE_MAX)
                 return {"league": league, "source": "ESPN", "summary": result, "result": result}
-
-        past = [(dt_local, txt) for txt, dt_local, tag in parsed if dt_local and tag == "FINAL"]
-        past.sort(key=lambda x: x[0], reverse=True)
-        if intent == "last_week":
-            recent = [txt for dt_local, txt in past if dt_local >= now_local - timedelta(days=10)]
-            if recent:
-                result = " | ".join(recent[:2])
-                _ttl_cache_set(_SPORTS_CACHE, cache_key, (time.monotonic(), result), _SPORTS_CACHE_MAX)
-                return {"league": league, "source": "ESPN", "summary": result, "result": result}
-        if past:
-            result = past[0][1]
-            _ttl_cache_set(_SPORTS_CACHE, cache_key, (time.monotonic(), result), _SPORTS_CACHE_MAX)
-            return {"league": league, "source": "ESPN", "summary": result, "result": result}
-
-        api_fb = await _fetch_api_sports_nfl_fallback(team_name, intent, now_local)
-        if api_fb:
-            _ttl_cache_set(_SPORTS_CACHE, cache_key, (time.monotonic(), api_fb), _SPORTS_CACHE_MAX)
-            return {"league": league, "source": "API-SPORTS", "summary": api_fb, "result": api_fb}
-
-    dates_to_check = (
-        [(now_local - timedelta(days=1)).strftime("%Y%m%d")]
-        if intent == "yesterday"
-        else ([(now_local + timedelta(days=1)).strftime("%Y%m%d")] if intent == "tomorrow" else [now_local.strftime("%Y%m%d")])
-    )
-    collected: List[str] = []
-    for d_str in dates_to_check:
-        data = await _get_json(f"https://site.api.espn.com/apis/site/v2/sports/{sport}/{league}/scoreboard", params={"dates": d_str})
-        events = (data or {}).get("events") if isinstance(data, dict) else None
-        if isinstance(events, list):
-            for ev in events:
-                collected.append(_format_espn_event(ev, req.tz_name)[0])
-    if collected:
-        summary = f"{league.upper()} scores:\n" + "\n".join(f"- {ln}" for ln in collected[:10])
-        _ttl_cache_set(_SPORTS_CACHE, cache_key, (time.monotonic(), summary), _SPORTS_CACHE_MAX)
-        return {"league": league, "source": "ESPN", "scores": collected[:10], "summary": summary, "result": summary}
-
-    _, rss_items = await _fetch_feeds_merged(SPORTS_RSS_FEEDS, per_feed=5, total_limit=15)
-    if rss_items:
-        match_terms = [t for t in (team_name or req.query or league).lower().split() if len(t) > 2]
-        matched_rss = [
-            it for it in rss_items
-            if any(term in f"{it.get('title', '')} {it.get('summary', '')}".lower() for term in match_terms)
-        ]
-        if matched_rss:
-            summary = "\n".join(f"- {it['title']}: {it.get('summary', '')}" for it in matched_rss[:4])
+    
+            api_fb = await _fetch_api_sports_nfl_fallback(team_name, intent, now_local)
+            if api_fb:
+                _ttl_cache_set(_SPORTS_CACHE, cache_key, (time.monotonic(), api_fb), _SPORTS_CACHE_MAX)
+                return {"league": league, "source": "API-SPORTS", "summary": api_fb, "result": api_fb}
+    
+        dates_to_check = (
+            [(now_local - timedelta(days=1)).strftime("%Y%m%d")]
+            if intent == "yesterday"
+            else ([(now_local + timedelta(days=1)).strftime("%Y%m%d")] if intent == "tomorrow" else [now_local.strftime("%Y%m%d")])
+        )
+        collected: List[str] = []
+        for d_str in dates_to_check:
+            data = await _get_json(f"https://site.api.espn.com/apis/site/v2/sports/{sport}/{league}/scoreboard", params={"dates": d_str})
+            events = (data or {}).get("events") if isinstance(data, dict) else None
+            if isinstance(events, list):
+                for ev in events:
+                    collected.append(_format_espn_event(ev, req.tz_name)[0])
+        if collected:
+            summary = f"{league.upper()} scores:\n" + "\n".join(f"- {ln}" for ln in collected[:10])
             _ttl_cache_set(_SPORTS_CACHE, cache_key, (time.monotonic(), summary), _SPORTS_CACHE_MAX)
-            return {"league": league, "source": "Sports RSS", "summary": summary, "result": summary}
-
-    date_hint = now_local.strftime("%B %d %Y")
-    target_label = team_name or req.query or league
-    score_query = (
-        f"{target_label} next game schedule {date_hint}"
-        if intent in ("next_game", "tomorrow")
-        else f"{target_label} final score {date_hint}"
-    )
-    fb = await search_chain(score_query, limit=4)
-    if fb:
-        summary = "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)
-        _ttl_cache_set(_SPORTS_CACHE, cache_key, (time.monotonic(), summary), _SPORTS_CACHE_MAX)
-        return {"league": league, "source": fb[0]["source"], "summary": summary, "result": summary}
-
-    if cached and (time.monotonic() - cached[0]) < _SPORTS_STALE_TTL_SEC:
-        stale_msg = f"(Last cached result) {cached[1]}"
-        return {"league": league, "source": "stale_cache", "summary": stale_msg, "result": stale_msg}
-
-    msg = f"No {league.upper()} scores or schedule found for that timeframe."
-    return {"league": league, "summary": msg, "result": msg}
+            return {"league": league, "source": "ESPN", "scores": collected[:10], "summary": summary, "result": summary}
+    
+        _, rss_items = await _fetch_feeds_merged(SPORTS_RSS_FEEDS, per_feed=5, total_limit=15)
+        if rss_items:
+            match_terms = [t for t in (team_name or req.query or league).lower().split() if len(t) > 2]
+            matched_rss = [
+                it for it in rss_items
+                if any(term in f"{it.get('title', '')} {it.get('summary', '')}".lower() for term in match_terms)
+            ]
+            if matched_rss:
+                summary = "\n".join(f"- {it['title']}: {it.get('summary', '')}" for it in matched_rss[:4])
+                _ttl_cache_set(_SPORTS_CACHE, cache_key, (time.monotonic(), summary), _SPORTS_CACHE_MAX)
+                return {"league": league, "source": "Sports RSS", "summary": summary, "result": summary}
+    
+        date_hint = now_local.strftime("%B %d %Y")
+        target_label = team_name or req.query or league
+        score_query = (
+            f"{target_label} next game schedule {date_hint}"
+            if intent in ("next_game", "tomorrow")
+            else f"{target_label} final score {date_hint}"
+        )
+        fb = await search_chain(score_query, limit=4)
+        if fb:
+            summary = "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)
+            _ttl_cache_set(_SPORTS_CACHE, cache_key, (time.monotonic(), summary), _SPORTS_CACHE_MAX)
+            return {"league": league, "source": fb[0]["source"], "summary": summary, "result": summary}
+    
+        if cached and (time.monotonic() - cached[0]) < _SPORTS_STALE_TTL_SEC:
+            stale_msg = f"(Last cached result) {cached[1]}"
+            return {"league": league, "source": "stale_cache", "summary": stale_msg, "result": stale_msg}
+    
+        msg = f"No {league.upper()} scores or schedule found for that timeframe."
+        return {"league": league, "summary": msg, "result": msg}
+    return await _run_with_budget(_impl(req), FAST_ROUTE_TIMEOUT_SEC, 'get_sports_scores', {"summary": "Sports lookup timed out.", "result": "Sports lookup timed out."})
 
 
 @app.post("/tools/get_price")
@@ -2359,23 +2391,25 @@ async def get_price(
     req: QueryRequest, x_api_key: Optional[str] = Header(default=None)
 ) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
-    item = (req.query or "").strip()
-    if not item:
-        msg = "Tell me which product, grocery item, or vehicle you want the price for."
-        return {"summary": msg, "result": msg}
-    ql = item.lower()
-    if any(k in ql for k in ("toyota", "honda", "ford", "chevy", "chevrolet", "tesla", "bmw", "car", "truck", "suv", "sedan", "86", "camry", "civic")):
-        search_q = f"{item} MSRP starting price USD 2026"
-    elif any(k in ql for k in ("pound", "lb", "gallon", "dozen", "carrot", "milk", "egg", "bread", "apple", "banana", "beef", "chicken", "grocery")):
-        search_q = f"average US retail price of {item} today"
-    else:
-        search_q = f"{item} current price USD"
-    hits = await search_chain(search_q, limit=5)
-    if hits:
-        summary = "\n".join(f"- {h['title']}: {h['snippet']}" for h in hits[:4])
-        return {"item": item, "source": hits[0]["source"], "results": hits, "summary": summary, "result": summary}
-    msg = f"Couldn't find current pricing for '{item}' right now."
-    return {"item": item, "summary": msg, "result": msg}
+    async def _impl(req) -> Dict[str, Any]:
+        item = (req.query or "").strip()
+        if not item:
+            msg = "Tell me which product, grocery item, or vehicle you want the price for."
+            return {"summary": msg, "result": msg}
+        ql = item.lower()
+        if any(k in ql for k in ("toyota", "honda", "ford", "chevy", "chevrolet", "tesla", "bmw", "car", "truck", "suv", "sedan", "86", "camry", "civic")):
+            search_q = f"{item} MSRP starting price USD 2026"
+        elif any(k in ql for k in ("pound", "lb", "gallon", "dozen", "carrot", "milk", "egg", "bread", "apple", "banana", "beef", "chicken", "grocery")):
+            search_q = f"average US retail price of {item} today"
+        else:
+            search_q = f"{item} current price USD"
+        hits = await search_chain(search_q, limit=5)
+        if hits:
+            summary = "\n".join(f"- {h['title']}: {h['snippet']}" for h in hits[:4])
+            return {"item": item, "source": hits[0]["source"], "results": hits, "summary": summary, "result": summary}
+        msg = f"Couldn't find current pricing for '{item}' right now."
+        return {"item": item, "summary": msg, "result": msg}
+    return await _run_with_budget(_impl(req), RESEARCH_ROUTE_TIMEOUT_SEC, 'get_price', {"summary": "Price lookup timed out.", "result": "Price lookup timed out."})
 
 
 CURRENCY_WORDS = {
@@ -2406,23 +2440,25 @@ async def get_fx(
     req: QueryRequest, x_api_key: Optional[str] = Header(default=None)
 ) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
-    base_code, quote_code = _detect_pair(req.query, req.base, req.quote)
-    if base_code == quote_code:
-        msg = f"1 {base_code} is 1.0 {quote_code}."
-        return {"base": base_code, "quote": quote_code, "rate": 1.0, "summary": msg, "result": msg}
-    v2 = await _get_json(f"https://api.frankfurter.dev/v2/rate/{base_code.lower()}/{quote_code.lower()}")
-    if isinstance(v2, dict) and v2.get("rate") is not None:
-        rate = float(v2["rate"])
-        dt = v2.get("date", _now_local().strftime("%Y-%m-%d"))
-        msg = f"1 {base_code} is {rate} {quote_code} (as of {dt})."
-        return {"base": base_code, "quote": quote_code, "rate": rate, "date": dt, "source": "Frankfurter v2", "summary": msg, "result": msg}
-    er = await _get_json(f"https://open.er-api.com/v6/latest/{base_code}")
-    if isinstance(er, dict) and isinstance(er.get("rates"), dict) and quote_code in er["rates"]:
-        rate = float(er["rates"][quote_code])
-        msg = f"1 {base_code} is {rate} {quote_code}."
-        return {"base": base_code, "quote": quote_code, "rate": rate, "source": "OpenER-API", "summary": msg, "result": msg}
-    msg = f"Couldn't pull the rate for {base_code} to {quote_code}."
-    return {"base": base_code, "quote": quote_code, "summary": msg, "result": msg}
+    async def _impl(req) -> Dict[str, Any]:
+        base_code, quote_code = _detect_pair(req.query, req.base, req.quote)
+        if base_code == quote_code:
+            msg = f"1 {base_code} is 1.0 {quote_code}."
+            return {"base": base_code, "quote": quote_code, "rate": 1.0, "summary": msg, "result": msg}
+        v2 = await _get_json(f"https://api.frankfurter.dev/v2/rate/{base_code.lower()}/{quote_code.lower()}")
+        if isinstance(v2, dict) and v2.get("rate") is not None:
+            rate = float(v2["rate"])
+            dt = v2.get("date", _now_local().strftime("%Y-%m-%d"))
+            msg = f"1 {base_code} is {rate} {quote_code} (as of {dt})."
+            return {"base": base_code, "quote": quote_code, "rate": rate, "date": dt, "source": "Frankfurter v2", "summary": msg, "result": msg}
+        er = await _get_json(f"https://open.er-api.com/v6/latest/{base_code}")
+        if isinstance(er, dict) and isinstance(er.get("rates"), dict) and quote_code in er["rates"]:
+            rate = float(er["rates"][quote_code])
+            msg = f"1 {base_code} is {rate} {quote_code}."
+            return {"base": base_code, "quote": quote_code, "rate": rate, "source": "OpenER-API", "summary": msg, "result": msg}
+        msg = f"Couldn't pull the rate for {base_code} to {quote_code}."
+        return {"base": base_code, "quote": quote_code, "summary": msg, "result": msg}
+    return await _run_with_budget(_impl(req), FAST_ROUTE_TIMEOUT_SEC, 'get_fx', {"summary": "FX lookup timed out.", "result": "FX lookup timed out."})
 
 
 @app.post("/tools/get_holidays")
@@ -2430,15 +2466,17 @@ async def get_holidays(
     req: QueryRequest, x_api_key: Optional[str] = Header(default=None)
 ) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
-    country = (req.country_code or "US").strip().upper()
-    year = req.year or _now_local().year
-    data = await _get_json(f"https://nagerholidays.com/api/v4/Holidays/{country}/{year}")
-    if isinstance(data, list) and data:
-        holidays = [{"date": h.get("date"), "name": h.get("name"), "types": h.get("holidayTypes", [])} for h in data]
-        summary = f"{country} holidays in {year}:\n" + "\n".join(f"- {h['date']}: {h['name']}" for h in holidays[:12])
-        return {"country": country, "year": year, "source": "Nager.Date v4", "holidays": holidays, "summary": summary, "result": summary}
-    msg = f"No holiday dates found for {country} in {year}."
-    return {"country": country, "year": year, "holidays": [], "summary": msg, "result": msg}
+    async def _impl(req) -> Dict[str, Any]:
+        country = (req.country_code or "US").strip().upper()
+        year = req.year or _now_local().year
+        data = await _get_json(f"https://nagerholidays.com/api/v4/Holidays/{country}/{year}")
+        if isinstance(data, list) and data:
+            holidays = [{"date": h.get("date"), "name": h.get("name"), "types": h.get("holidayTypes", [])} for h in data]
+            summary = f"{country} holidays in {year}:\n" + "\n".join(f"- {h['date']}: {h['name']}" for h in holidays[:12])
+            return {"country": country, "year": year, "source": "Nager.Date v4", "holidays": holidays, "summary": summary, "result": summary}
+        msg = f"No holiday dates found for {country} in {year}."
+        return {"country": country, "year": year, "holidays": [], "summary": msg, "result": msg}
+    return await _run_with_budget(_impl(req), RESEARCH_ROUTE_TIMEOUT_SEC, 'get_holidays', {"holidays": [], "summary": "Holiday lookup timed out.", "result": "Holiday lookup timed out."})
 
 
 @app.post("/tools/get_earthquakes")
@@ -2446,29 +2484,31 @@ async def get_earthquakes(
     req: QueryRequest, x_api_key: Optional[str] = Header(default=None)
 ) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
-    days = req.days if req.days and req.days > 0 else 7
-    min_mag = req.min_magnitude if req.min_magnitude is not None else 2.5
-    now_utc = datetime.now(timezone.utc)
-    start_iso = (now_utc - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S")
-    params: Dict[str, Any] = {"format": "geojson", "starttime": start_iso, "minmagnitude": min_mag, "orderby": "time", "limit": 10}
-    loc_text = (req.location or req.query or "").strip().lower()
-    if "california" in loc_text or "ca" in loc_text.split():
-        params.update({"minlatitude": 32.5, "maxlatitude": 42.0, "minlongitude": -124.5, "maxlongitude": -114.0})
-    geo = await _get_json("https://earthquake.usgs.gov/fdsnws/event/1/query", params=params)
-    if isinstance(geo, dict) and isinstance(geo.get("features"), list) and geo["features"]:
-        quakes = []
-        for feat in geo["features"][:6]:
-            props = feat.get("properties", {})
-            geom = feat.get("geometry", {}).get("coordinates", [None, None, None])
-            quakes.append({"magnitude": props.get("mag"), "place": props.get("place", "Unknown location"), "time": _format_ts(props.get("time"), req.tz_name or "America/Los_Angeles"), "depth_km": geom[2] if len(geom) >= 3 else None})
-        summary = "Recent earthquakes:\n" + "\n".join(f"- M{q['magnitude']} — {q['place']} ({q['time']})" for q in quakes)
-        return {"source": "USGS", "earthquakes": quakes, "summary": summary, "result": summary}
-    fb = await search_chain(f"recent earthquakes {req.location or req.query or 'worldwide'}", limit=4)
-    if fb:
-        summary = "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)
-        return {"source": fb[0]["source"], "results": fb, "summary": summary, "result": summary}
-    msg = "No recent quakes matched that."
-    return {"earthquakes": [], "summary": msg, "result": msg}
+    async def _impl(req) -> Dict[str, Any]:
+        days = req.days if req.days and req.days > 0 else 7
+        min_mag = req.min_magnitude if req.min_magnitude is not None else 2.5
+        now_utc = datetime.now(timezone.utc)
+        start_iso = (now_utc - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S")
+        params: Dict[str, Any] = {"format": "geojson", "starttime": start_iso, "minmagnitude": min_mag, "orderby": "time", "limit": 10}
+        loc_text = (req.location or req.query or "").strip().lower()
+        if "california" in loc_text or "ca" in loc_text.split():
+            params.update({"minlatitude": 32.5, "maxlatitude": 42.0, "minlongitude": -124.5, "maxlongitude": -114.0})
+        geo = await _get_json("https://earthquake.usgs.gov/fdsnws/event/1/query", params=params)
+        if isinstance(geo, dict) and isinstance(geo.get("features"), list) and geo["features"]:
+            quakes = []
+            for feat in geo["features"][:6]:
+                props = feat.get("properties", {})
+                geom = feat.get("geometry", {}).get("coordinates", [None, None, None])
+                quakes.append({"magnitude": props.get("mag"), "place": props.get("place", "Unknown location"), "time": _format_ts(props.get("time"), req.tz_name or "America/Los_Angeles"), "depth_km": geom[2] if len(geom) >= 3 else None})
+            summary = "Recent earthquakes:\n" + "\n".join(f"- M{q['magnitude']} — {q['place']} ({q['time']})" for q in quakes)
+            return {"source": "USGS", "earthquakes": quakes, "summary": summary, "result": summary}
+        fb = await search_chain(f"recent earthquakes {req.location or req.query or 'worldwide'}", limit=4)
+        if fb:
+            summary = "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)
+            return {"source": fb[0]["source"], "results": fb, "summary": summary, "result": summary}
+        msg = "No recent quakes matched that."
+        return {"earthquakes": [], "summary": msg, "result": msg}
+    return await _run_with_budget(_impl(req), RESEARCH_ROUTE_TIMEOUT_SEC, 'get_earthquakes', {"earthquakes": [], "summary": "Earthquake lookup timed out.", "result": "Earthquake lookup timed out."})
 
 
 EMAIL_REGEX = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
@@ -2605,106 +2645,108 @@ async def lookup_business(
     req: QueryRequest, x_api_key: Optional[str] = Header(default=None)
 ) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
-    target = (req.query or "").strip()
-    if not target:
-        msg = "Give me the name of the business or agency."
-        return {"summary": msg, "result": msg}
-
-    variants = _business_query_variants(target)
-    primary_q = variants[0]
-    alt_q = variants[1] if len(variants) > 1 else ""
-
-    # Single Nominatim call per request to stay within rate limits; Photon gets variants
-    tasks: List[Any] = [
-        _lookup_nominatim(primary_q),
-        _lookup_photon(primary_q),
-        _lookup_census(primary_q),
-        _lookup_open_meteo_place(primary_q),
-    ]
-    if alt_q:
-        tasks.append(_lookup_photon(alt_q))
-
-    gathered = await asyncio.gather(*tasks, return_exceptions=True)
-
-    nom_res = gathered[0] if isinstance(gathered[0], dict) else {}
-    photon_res = gathered[1] if isinstance(gathered[1], dict) else {}
-    census_res = gathered[2] if isinstance(gathered[2], dict) else {}
-    om_res = gathered[3] if isinstance(gathered[3], dict) else {}
-    alt_photon = gathered[4] if alt_q and len(gathered) > 4 and isinstance(gathered[4], dict) else {}
-    search_results: List[Dict[str, str]] = []
-
-    sources_used: List[str] = []
-    address = phone = email = website = ""
-
-    # Prefer structured hits that include a street number first
-    ordered_hits = [nom_res, photon_res, alt_photon, census_res, om_res]
-    for hit in ordered_hits:
-        if not hit:
-            continue
-        cand_addr = hit.get("address") or ""
-        if cand_addr and (_has_street_number(cand_addr) or not address):
-            address = cand_addr
-            if hit.get("source") and hit["source"] not in sources_used:
-                sources_used.append(hit["source"])
-        if not phone and hit.get("phone"):
-            phone = hit["phone"]
-        if not email and hit.get("email"):
-            email = hit["email"]
-        if not website and hit.get("website"):
-            website = hit["website"]
-
-    if not (address and _has_street_number(address) and phone):
-        fb_hits = await search_chain(f"{primary_q} street address phone number", limit=5)
-        if isinstance(fb_hits, list):
-            search_results = fb_hits
-
-    found_emails: List[str] = [email] if email else []
-    for r in search_results:
-        blob = f"{r.get('title', '')} {r.get('snippet', '')}"
-        for match in EMAIL_REGEX.findall(blob):
-            if not match.lower().endswith((".png", ".jpg", ".jpeg", ".gif", ".webp")) and match not in found_emails:
-                found_emails.append(match)
-        if not phone:
-            pm = PHONE_REGEX.search(blob)
-            if pm:
-                phone = pm.group(0)
-        if not website and r.get("url"):
-            website = str(r.get("url") or "").strip()
-
-    snippet_addr = _extract_address_from_snippets(search_results) if search_results else ""
-    if snippet_addr and (not address or not _has_street_number(address)):
-        address = snippet_addr
-        src = str((search_results[0] or {}).get("source") or "web_search")
-        if src not in sources_used:
-            sources_used.append(src)
-
-    print(f"[lookup_business] query={target!r} addr={address!r} phone={phone!r} sources={sources_used}", flush=True)
-
-    parts = [f"Name: {target}"]
-    if address:
-        parts.append(f"Address: {address}")
-    else:
-        parts.append("Address: not found in current lookup sources")
-    if phone:
-        parts.append(f"Phone: {phone}")
-    if found_emails:
-        parts.append(f"Email: {', '.join(found_emails[:3])}")
-    if website:
-        parts.append(f"Website: {website}")
-    if sources_used:
-        parts.append(f"Sources: {', '.join(sources_used)}")
-
-    summary = "\n".join(parts)
-    return {
-        "query": target,
-        "address": address,
-        "phone": phone,
-        "emails": found_emails[:3],
-        "website": website,
-        "sources": sources_used,
-        "summary": summary,
-        "result": summary,
-    }
+    async def _impl(req) -> Dict[str, Any]:
+        target = (req.query or "").strip()
+        if not target:
+            msg = "Give me the name of the business or agency."
+            return {"summary": msg, "result": msg}
+    
+        variants = _business_query_variants(target)
+        primary_q = variants[0]
+        alt_q = variants[1] if len(variants) > 1 else ""
+    
+        # Single Nominatim call per request to stay within rate limits; Photon gets variants
+        tasks: List[Any] = [
+            _lookup_nominatim(primary_q),
+            _lookup_photon(primary_q),
+            _lookup_census(primary_q),
+            _lookup_open_meteo_place(primary_q),
+        ]
+        if alt_q:
+            tasks.append(_lookup_photon(alt_q))
+    
+        gathered = await asyncio.gather(*tasks, return_exceptions=True)
+    
+        nom_res = gathered[0] if isinstance(gathered[0], dict) else {}
+        photon_res = gathered[1] if isinstance(gathered[1], dict) else {}
+        census_res = gathered[2] if isinstance(gathered[2], dict) else {}
+        om_res = gathered[3] if isinstance(gathered[3], dict) else {}
+        alt_photon = gathered[4] if alt_q and len(gathered) > 4 and isinstance(gathered[4], dict) else {}
+        search_results: List[Dict[str, str]] = []
+    
+        sources_used: List[str] = []
+        address = phone = email = website = ""
+    
+        # Prefer structured hits that include a street number first
+        ordered_hits = [nom_res, photon_res, alt_photon, census_res, om_res]
+        for hit in ordered_hits:
+            if not hit:
+                continue
+            cand_addr = hit.get("address") or ""
+            if cand_addr and (_has_street_number(cand_addr) or not address):
+                address = cand_addr
+                if hit.get("source") and hit["source"] not in sources_used:
+                    sources_used.append(hit["source"])
+            if not phone and hit.get("phone"):
+                phone = hit["phone"]
+            if not email and hit.get("email"):
+                email = hit["email"]
+            if not website and hit.get("website"):
+                website = hit["website"]
+    
+        if not (address and _has_street_number(address) and phone):
+            fb_hits = await search_chain(f"{primary_q} street address phone number", limit=5)
+            if isinstance(fb_hits, list):
+                search_results = fb_hits
+    
+        found_emails: List[str] = [email] if email else []
+        for r in search_results:
+            blob = f"{r.get('title', '')} {r.get('snippet', '')}"
+            for match in EMAIL_REGEX.findall(blob):
+                if not match.lower().endswith((".png", ".jpg", ".jpeg", ".gif", ".webp")) and match not in found_emails:
+                    found_emails.append(match)
+            if not phone:
+                pm = PHONE_REGEX.search(blob)
+                if pm:
+                    phone = pm.group(0)
+            if not website and r.get("url"):
+                website = str(r.get("url") or "").strip()
+    
+        snippet_addr = _extract_address_from_snippets(search_results) if search_results else ""
+        if snippet_addr and (not address or not _has_street_number(address)):
+            address = snippet_addr
+            src = str((search_results[0] or {}).get("source") or "web_search")
+            if src not in sources_used:
+                sources_used.append(src)
+    
+        print(f"[lookup_business] query={target!r} addr={address!r} phone={phone!r} sources={sources_used}", flush=True)
+    
+        parts = [f"Name: {target}"]
+        if address:
+            parts.append(f"Address: {address}")
+        else:
+            parts.append("Address: not found in current lookup sources")
+        if phone:
+            parts.append(f"Phone: {phone}")
+        if found_emails:
+            parts.append(f"Email: {', '.join(found_emails[:3])}")
+        if website:
+            parts.append(f"Website: {website}")
+        if sources_used:
+            parts.append(f"Sources: {', '.join(sources_used)}")
+    
+        summary = "\n".join(parts)
+        return {
+            "query": target,
+            "address": address,
+            "phone": phone,
+            "emails": found_emails[:3],
+            "website": website,
+            "sources": sources_used,
+            "summary": summary,
+            "result": summary,
+        }
+    return await _run_with_budget(_impl(req), RESEARCH_ROUTE_TIMEOUT_SEC, 'lookup_business', {"summary": "Business lookup timed out.", "result": "Business lookup timed out."})
 
 
 @app.post("/tools/lookup_media")
@@ -2712,38 +2754,40 @@ async def lookup_media(
     req: QueryRequest, x_api_key: Optional[str] = Header(default=None)
 ) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
-    q = (req.query or "").strip()
-    if not q:
-        msg = "Give me the band, song, album, or movie."
+    async def _impl(req) -> Dict[str, Any]:
+        q = (req.query or "").strip()
+        if not q:
+            msg = "Give me the band, song, album, or movie."
+            return {"summary": msg, "result": msg}
+        ql = q.lower()
+        is_music = any(k in ql for k in ("album", "song", "songs", "tracklist", "band", "singer", "artist", "discography"))
+        is_movie = any(k in ql for k in ("movie", "film", "actress", "actor", "cast", "character", "director", "scene"))
+        if is_music and not is_movie:
+            mb = await _get_json("https://musicbrainz.org/ws/2/release-group", params={"query": q, "fmt": "json", "limit": 5})
+            if isinstance(mb, dict) and isinstance(mb.get("release-groups"), list) and mb["release-groups"]:
+                lines = [f"- {rg.get('title', '')} ({rg.get('first-release-date') or 'n/a'}) by {', '.join(ac.get('name', '') for ac in rg.get('artist-credit', []) if isinstance(ac, dict) and ac.get('name')) or q}" for rg in mb["release-groups"][:5]]
+                summary = "\n".join(lines)
+                return {"source": "MusicBrainz", "summary": summary, "result": summary}
+        if is_movie and TMDB_API_KEY:
+            cleaned_q = re.sub(r" (movie|film|who is the actress in|who played|character) ", "", q, flags=re.I).strip() or q
+            tmdb = await _get_json("https://api.themoviedb.org/3/search/movie", params={"api_key": TMDB_API_KEY, "query": cleaned_q})
+            if isinstance(tmdb, dict) and isinstance(tmdb.get("results"), list) and tmdb["results"]:
+                m0 = tmdb["results"][0]
+                summary = f"{m0.get('title')} ({m0.get('release_date', '')[:4]}): {m0.get('overview', '')}"
+                return {"source": "TMDB", "summary": summary, "result": summary}
+        if is_movie and OMDB_API_KEY:
+            cleaned_q = re.sub(r" (movie|film|who is the actress in|who played|character) ", "", q, flags=re.I).strip() or q
+            omdb = await _get_json("https://www.omdbapi.com/", params={"apikey": OMDB_API_KEY, "t": cleaned_q})
+            if isinstance(omdb, dict) and omdb.get("Response") == "True":
+                summary = f"{omdb.get('Title')} ({omdb.get('Year')}): {omdb.get('Plot', '')}"
+                return {"source": "OMDb", "summary": summary, "result": summary}
+        fb = await search_chain(q, limit=4)
+        if fb:
+            summary = "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)
+            return {"source": fb[0]["source"], "summary": summary, "result": summary}
+        msg = f"Couldn't find media info for '{q}'."
         return {"summary": msg, "result": msg}
-    ql = q.lower()
-    is_music = any(k in ql for k in ("album", "song", "songs", "tracklist", "band", "singer", "artist", "discography"))
-    is_movie = any(k in ql for k in ("movie", "film", "actress", "actor", "cast", "character", "director", "scene"))
-    if is_music and not is_movie:
-        mb = await _get_json("https://musicbrainz.org/ws/2/release-group", params={"query": q, "fmt": "json", "limit": 5})
-        if isinstance(mb, dict) and isinstance(mb.get("release-groups"), list) and mb["release-groups"]:
-            lines = [f"- {rg.get('title', '')} ({rg.get('first-release-date') or 'n/a'}) by {', '.join(ac.get('name', '') for ac in rg.get('artist-credit', []) if isinstance(ac, dict) and ac.get('name')) or q}" for rg in mb["release-groups"][:5]]
-            summary = "\n".join(lines)
-            return {"source": "MusicBrainz", "summary": summary, "result": summary}
-    if is_movie and TMDB_API_KEY:
-        cleaned_q = re.sub(r" (movie|film|who is the actress in|who played|character) ", "", q, flags=re.I).strip() or q
-        tmdb = await _get_json("https://api.themoviedb.org/3/search/movie", params={"api_key": TMDB_API_KEY, "query": cleaned_q})
-        if isinstance(tmdb, dict) and isinstance(tmdb.get("results"), list) and tmdb["results"]:
-            m0 = tmdb["results"][0]
-            summary = f"{m0.get('title')} ({m0.get('release_date', '')[:4]}): {m0.get('overview', '')}"
-            return {"source": "TMDB", "summary": summary, "result": summary}
-    if is_movie and OMDB_API_KEY:
-        cleaned_q = re.sub(r" (movie|film|who is the actress in|who played|character) ", "", q, flags=re.I).strip() or q
-        omdb = await _get_json("https://www.omdbapi.com/", params={"apikey": OMDB_API_KEY, "t": cleaned_q})
-        if isinstance(omdb, dict) and omdb.get("Response") == "True":
-            summary = f"{omdb.get('Title')} ({omdb.get('Year')}): {omdb.get('Plot', '')}"
-            return {"source": "OMDb", "summary": summary, "result": summary}
-    fb = await search_chain(q, limit=4)
-    if fb:
-        summary = "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)
-        return {"source": fb[0]["source"], "summary": summary, "result": summary}
-    msg = f"Couldn't find media info for '{q}'."
-    return {"summary": msg, "result": msg}
+    return await _run_with_budget(_impl(req), RESEARCH_ROUTE_TIMEOUT_SEC, 'lookup_media', {"summary": "Media lookup timed out.", "result": "Media lookup timed out."})
 
 
 def _haversine_miles(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -2800,32 +2844,34 @@ async def get_distance(
     req: QueryRequest, x_api_key: Optional[str] = Header(default=None)
 ) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
-    origin, dest = (req.origin or "").strip(), (req.destination or "").strip()
-    if not origin or not dest:
-        m = re.search(r"(?:from|between)\s+(.+?)\s+(?:to|and)\s+(.+?)(?:\?|$|by )", req.query or "", flags=re.I)
-        if m:
-            origin, dest = m.group(1).strip(), m.group(2).strip()
-    if not origin or not dest:
-        msg = "Need both a starting point and a destination."
+    async def _impl(req) -> Dict[str, Any]:
+        origin, dest = (req.origin or "").strip(), (req.destination or "").strip()
+        if not origin or not dest:
+            m = re.search(r"(?:from|between)\s+(.+?)\s+(?:to|and)\s+(.+?)(?:\?|$|by )", req.query or "", flags=re.I)
+            if m:
+                origin, dest = m.group(1).strip(), m.group(2).strip()
+        if not origin or not dest:
+            msg = "Need both a starting point and a destination."
+            return {"summary": msg, "result": msg}
+        g1, g2 = await asyncio.gather(_geocode_city(origin), _geocode_city(dest))
+        if g1 and g2:
+            straight_miles = round(_haversine_miles(g1[0], g1[1], g2[0], g2[1]), 1)
+            flight_str = _format_duration((straight_miles / 520.0) * 3600.0 + 1800.0)
+            parts = [f"Straight-line distance from {origin} to {dest} is about {straight_miles:,.1f} miles (estimated flight time: {flight_str})."]
+            route = await _get_json(f"https://router.project-osrm.org/route/v1/driving/{g1[1]},{g1[0]};{g2[1]},{g2[0]}", params={"overview": "false"})
+            if isinstance(route, dict) and isinstance(route.get("routes"), list) and route["routes"]:
+                r0 = route["routes"][0]
+                drive_miles = round(float(r0.get("distance", 0.0)) / 1609.344, 1)
+                parts.append(f"Driving distance is about {drive_miles:,.1f} miles ({_format_duration(float(r0.get('duration', 0.0)))}).")
+            msg = " ".join(parts)
+            return {"summary": msg, "result": msg}
+        fb = await search_chain(f"distance and travel time from {origin} to {dest}", limit=3)
+        if fb:
+            summary = "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)
+            return {"summary": summary, "result": summary}
+        msg = f"Couldn't figure out the distance between {origin} and {dest}."
         return {"summary": msg, "result": msg}
-    g1, g2 = await asyncio.gather(_geocode_city(origin), _geocode_city(dest))
-    if g1 and g2:
-        straight_miles = round(_haversine_miles(g1[0], g1[1], g2[0], g2[1]), 1)
-        flight_str = _format_duration((straight_miles / 520.0) * 3600.0 + 1800.0)
-        parts = [f"Straight-line distance from {origin} to {dest} is about {straight_miles:,.1f} miles (estimated flight time: {flight_str})."]
-        route = await _get_json(f"https://router.project-osrm.org/route/v1/driving/{g1[1]},{g1[0]};{g2[1]},{g2[0]}", params={"overview": "false"})
-        if isinstance(route, dict) and isinstance(route.get("routes"), list) and route["routes"]:
-            r0 = route["routes"][0]
-            drive_miles = round(float(r0.get("distance", 0.0)) / 1609.344, 1)
-            parts.append(f"Driving distance is about {drive_miles:,.1f} miles ({_format_duration(float(r0.get('duration', 0.0)))}).")
-        msg = " ".join(parts)
-        return {"summary": msg, "result": msg}
-    fb = await search_chain(f"distance and travel time from {origin} to {dest}", limit=3)
-    if fb:
-        summary = "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)
-        return {"summary": summary, "result": summary}
-    msg = f"Couldn't figure out the distance between {origin} and {dest}."
-    return {"summary": msg, "result": msg}
+    return await _run_with_budget(_impl(req), RESEARCH_ROUTE_TIMEOUT_SEC, 'get_distance', {"summary": "Distance lookup timed out.", "result": "Distance lookup timed out."})
 
 
 @app.post("/tools/lookup_medication")
@@ -2833,47 +2879,49 @@ async def lookup_medication(
     req: QueryRequest, x_api_key: Optional[str] = Header(default=None)
 ) -> Dict[str, Any]:
     _verify_api_key(x_api_key)
-    drug = (req.query or "").strip()
-    if not drug:
-        msg = "Which medication are you asking about?"
+    async def _impl(req) -> Dict[str, Any]:
+        drug = (req.query or "").strip()
+        if not drug:
+            msg = "Which medication are you asking about?"
+            return {"summary": msg, "result": msg}
+        cleaned = (
+            re.sub(
+                r" (medication|drug|medicine|pill|side effects|dosage|uses|for|what is) ",
+                "",
+                drug,
+                flags=re.I,
+            ).strip()
+            or drug
+        )
+        fda = await _get_json(
+            "https://api.fda.gov/drug/label.json",
+            params={
+                "search": f'openfda.brand_name:"{cleaned}" OR openfda.generic_name:"{cleaned}"',
+                "limit": 1,
+            },
+        )
+        if isinstance(fda, dict) and isinstance(fda.get("results"), list) and fda["results"]:
+            item = fda["results"][0]
+            openfda = item.get("openfda", {})
+            brand = ", ".join(openfda.get("brand_name", [])[:2]) or cleaned
+            indications = _clean_html(" ".join(item.get("indications_and_usage", [])))[:300]
+            warnings = _clean_html(
+                " ".join(item.get("warnings_and_precautions", item.get("warnings", [])))
+            )[:240]
+            parts = [f"{brand}:"]
+            if indications:
+                parts.append(f"Uses: {indications}")
+            if warnings:
+                parts.append(f"Warnings: {warnings}")
+            summary = " ".join(parts)
+            return {"source": "openFDA", "summary": summary, "result": summary}
+        fb = await search_chain(f"{cleaned} medication uses side effects", limit=3)
+        if fb:
+            summary = "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)
+            return {"source": fb[0]["source"], "summary": summary, "result": summary}
+        msg = f"No label info turned up for '{cleaned}'."
         return {"summary": msg, "result": msg}
-    cleaned = (
-        re.sub(
-            r" (medication|drug|medicine|pill|side effects|dosage|uses|for|what is) ",
-            "",
-            drug,
-            flags=re.I,
-        ).strip()
-        or drug
-    )
-    fda = await _get_json(
-        "https://api.fda.gov/drug/label.json",
-        params={
-            "search": f'openfda.brand_name:"{cleaned}" OR openfda.generic_name:"{cleaned}"',
-            "limit": 1,
-        },
-    )
-    if isinstance(fda, dict) and isinstance(fda.get("results"), list) and fda["results"]:
-        item = fda["results"][0]
-        openfda = item.get("openfda", {})
-        brand = ", ".join(openfda.get("brand_name", [])[:2]) or cleaned
-        indications = _clean_html(" ".join(item.get("indications_and_usage", [])))[:300]
-        warnings = _clean_html(
-            " ".join(item.get("warnings_and_precautions", item.get("warnings", [])))
-        )[:240]
-        parts = [f"{brand}:"]
-        if indications:
-            parts.append(f"Uses: {indications}")
-        if warnings:
-            parts.append(f"Warnings: {warnings}")
-        summary = " ".join(parts)
-        return {"source": "openFDA", "summary": summary, "result": summary}
-    fb = await search_chain(f"{cleaned} medication uses side effects", limit=3)
-    if fb:
-        summary = "\n".join(f"- {r['title']}: {r['snippet']}" for r in fb)
-        return {"source": fb[0]["source"], "summary": summary, "result": summary}
-    msg = f"No label info turned up for '{cleaned}'."
-    return {"summary": msg, "result": msg}
+    return await _run_with_budget(_impl(req), RESEARCH_ROUTE_TIMEOUT_SEC, 'lookup_medication', {"summary": "Medication lookup timed out.", "result": "Medication lookup timed out."})
 
 
 

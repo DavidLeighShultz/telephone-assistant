@@ -383,6 +383,7 @@ class QueryRequest(BaseModel):
 
 class QuoteRequest(BaseModel):
     symbol: str = ""
+    symbols: Optional[List[str]] = None
 
 
 class LogCallRequest(BaseModel):
@@ -717,14 +718,33 @@ async def _resolve_ticker(query: str) -> Optional[str]:
     return None
 
 
-@app.post("/tools/get_quote")
-async def get_quote(
-    req: QuoteRequest, x_api_key: Optional[str] = Header(default=None)
-) -> Dict[str, Any]:
-    _verify_api_key(x_api_key)
-    raw_sym = (req.symbol or "").strip().upper()
+MARKET_INDEX_OR_FUTURES_EXACT = {
+    "^VIX", "^N225", "^KS11", "^HSI", "000300.SS", "000001.SS",
+    "^GDAXI", "^STOXX50E", "^GSPC", "^NDX", "^DJI",
+}
+
+
+def _is_futures_or_index_symbol(sym: str) -> bool:
+    s = (sym or "").strip().upper()
+    return s.endswith("=F") or s.startswith("^") or s in MARKET_INDEX_OR_FUTURES_EXACT
+
+
+def _classify_asset_type(sym: str) -> str:
+    s = (sym or "").strip().upper()
+    if s.endswith("=F"):
+        return "futures"
+    if s.startswith("^") or s in MARKET_INDEX_OR_FUTURES_EXACT:
+        return "index"
+    if s in ("BTC", "BTC-USD", "BTCUSD", "BITCOIN"):
+        return "crypto"
+    return "equity"
+
+
+async def _fetch_single_quote(raw_sym_in: str) -> Dict[str, Any]:
+    raw_sym = (raw_sym_in or "").strip().upper()
     if not raw_sym:
-        return {"result": "Need a ticker or crypto symbol for that."}
+        return {"symbol": "", "error": "missing_symbol", "result": "Need a ticker or crypto symbol for that."}
+
     q_cached = _QUOTE_CACHE.get(raw_sym)
     if q_cached and (time.monotonic() - q_cached[0]) < _QUOTE_CACHE_TTL_SEC:
         return q_cached[1]
@@ -735,11 +755,14 @@ async def get_quote(
         else raw_sym
     )
     sym = SYMBOL_ALIASES.get(raw_sym, raw_sym)
+    asset_type = _classify_asset_type(sym)
+    strict_market = _is_futures_or_index_symbol(sym) or _is_futures_or_index_symbol(raw_sym)
 
     if sym in ("BTC", "BTC-USD", "BTCUSD", "BITCOIN"):
         cg = await _get_json(
             "https://api.coingecko.com/api/v3/simple/price",
             params={"ids": "bitcoin", "vs_currencies": "usd", "include_24hr_change": "true"},
+            timeout=TIMEOUT_SEC,
         )
         if isinstance(cg, dict) and isinstance(cg.get("bitcoin"), dict) and cg["bitcoin"].get("usd") is not None:
             price = float(cg["bitcoin"]["usd"])
@@ -747,14 +770,23 @@ async def get_quote(
             msg = f"Bitcoin is around ${price:,.2f}"
             if chg is not None:
                 msg += f" ({float(chg):+.2f}% over 24 hours)"
-            out = {"result": msg + "."}
+            out = {
+                "symbol": raw_sym,
+                "resolved_symbol": "BTC-USD",
+                "asset_type": "crypto",
+                "price": price,
+                "change_pct": float(chg) if chg is not None else None,
+                "source": "CoinGecko",
+                "result": msg + ".",
+            }
             _ttl_cache_set(_QUOTE_CACHE, raw_sym, (time.monotonic(), out), _QUOTE_CACHE_MAX)
             return out
 
-    if FINNHUB_API_KEY and "-" not in sym and "=" not in sym:
+    if FINNHUB_API_KEY and not strict_market and "-" not in sym and "=" not in sym:
         data = await _get_json(
             "https://finnhub.io/api/v1/quote",
             params={"symbol": sym, "token": FINNHUB_API_KEY},
+            timeout=TIMEOUT_SEC,
         )
         if isinstance(data, dict) and data.get("c"):
             price = float(data["c"])
@@ -767,12 +799,26 @@ async def get_quote(
                 msg += f" ({float(change):+.2f}, {float(pct):+.2f}%)"
             if day_high is not None and day_low is not None:
                 msg += f", day high ${float(day_high):,.2f}, day low ${float(day_low):,.2f}"
-            return {"result": msg + "."}
+            out = {
+                "symbol": raw_sym,
+                "resolved_symbol": sym,
+                "asset_type": asset_type,
+                "price": price,
+                "change": float(change) if change is not None else None,
+                "change_pct": float(pct) if pct is not None else None,
+                "day_high": float(day_high) if day_high is not None else None,
+                "day_low": float(day_low) if day_low is not None else None,
+                "source": "Finnhub",
+                "result": msg + ".",
+            }
+            _ttl_cache_set(_QUOTE_CACHE, raw_sym, (time.monotonic(), out), _QUOTE_CACHE_MAX)
+            return out
 
     yahoo = await _get_json(
         f"https://query1.finance.yahoo.com/v8/finance/chart/{quote_plus(sym)}",
         params={"interval": "1d", "range": "5d"},
         headers=BROWSER_HEADERS,
+        timeout=TIMEOUT_SEC,
     )
     if isinstance(yahoo, dict):
         results = yahoo.get("chart", {}).get("result") or []
@@ -822,27 +868,102 @@ async def get_quote(
 
             if price is not None:
                 price_f = float(price)
-                msg = f"{display_name} last traded at ${price_f:,.2f}"
+                diff = None
+                pct = None
+                msg = f"{display_name} ({asset_type}) last traded at {price_f:,.2f}"
                 if prev is not None and float(prev) != 0.0:
                     prev_f = float(prev)
                     diff = price_f - prev_f
                     pct = (diff / prev_f) * 100.0
                     direction = "up" if diff > 0 else ("down" if diff < 0 else "flat")
-                    msg += f" ({direction} {abs(diff):,.2f}, {pct:+.2f}% vs prior close ${prev_f:,.2f})"
+                    msg += f" ({direction} {abs(diff):,.2f}, {pct:+.2f}% vs prior close {prev_f:,.2f})"
                 if day_high is not None and day_low is not None:
-                    msg += f", day high ${float(day_high):,.2f}, day low ${float(day_low):,.2f}"
-                if market_time:
-                    msg += f" as of {_format_ts(market_time)}"
-                out = {"result": msg + "."}
+                    msg += f", day high {float(day_high):,.2f}, day low {float(day_low):,.2f}"
+                as_of_str = _format_ts(market_time) if market_time else None
+                if as_of_str:
+                    msg += f" as of {as_of_str}"
+                out = {
+                    "symbol": raw_sym,
+                    "resolved_symbol": sym,
+                    "asset_type": asset_type,
+                    "price": price_f,
+                    "change": round(diff, 4) if diff is not None else None,
+                    "change_pct": round(pct, 4) if pct is not None else None,
+                    "day_high": float(day_high) if day_high is not None else None,
+                    "day_low": float(day_low) if day_low is not None else None,
+                    "as_of": as_of_str,
+                    "source": "Yahoo Finance Chart",
+                    "result": msg + ".",
+                }
                 _ttl_cache_set(_QUOTE_CACHE, raw_sym, (time.monotonic(), out), _QUOTE_CACHE_MAX)
                 return out
 
+    # Strict guardrail: never fall back to web search or historical scrape blobs for futures/indices
+    if strict_market:
+        err_msg = f"Chart feed returned no structured quote for {asset_type} symbol {raw_sym}; web-search fallback is disabled."
+        return {
+            "symbol": raw_sym,
+            "resolved_symbol": sym,
+            "asset_type": asset_type,
+            "error": "chart_unavailable",
+            "source": "none",
+            "result": err_msg,
+        }
+
     fb = await search_chain(f"{raw_sym} last closing price high low USD", limit=2)
     if fb:
-        return {"result": f"{fb[0]['title']}: {fb[0]['snippet']}"}
+        return {
+            "symbol": raw_sym,
+            "resolved_symbol": sym,
+            "asset_type": asset_type,
+            "source": fb[0]["source"],
+            "result": f"{fb[0]['title']}: {fb[0]['snippet']}",
+        }
 
-    return {"result": f"Couldn't pull a live or last closing quote for {display_name} right now."}
+    return {
+        "symbol": raw_sym,
+        "resolved_symbol": sym,
+        "asset_type": asset_type,
+        "error": "quote_unavailable",
+        "result": f"Couldn't pull a live or last closing quote for {display_name} right now.",
+    }
 
+
+@app.post("/tools/get_quote")
+async def get_quote(
+    req: QuoteRequest, x_api_key: Optional[str] = Header(default=None)
+) -> Dict[str, Any]:
+    _verify_api_key(x_api_key)
+    batch_syms = [s.strip().upper() for s in (req.symbols or []) if (s or "").strip()]
+    if batch_syms:
+        tasks = [
+            asyncio.wait_for(_fetch_single_quote(s), timeout=TIMEOUT_SEC + 1.0)
+            for s in batch_syms[:20]
+        ]
+        gathered = await asyncio.gather(*tasks, return_exceptions=True)
+        quotes: List[Dict[str, Any]] = []
+        lines: List[str] = []
+        for s, item in zip(batch_syms[:20], gathered):
+            if isinstance(item, dict):
+                quotes.append(item)
+                lines.append(f"- {item.get('result', '')}")
+            else:
+                err_item = {
+                    "symbol": s,
+                    "error": "timeout_or_error",
+                    "result": f"Timed out or failed fetching {s}.",
+                }
+                quotes.append(err_item)
+                lines.append(f"- {err_item['result']}")
+        return {"quotes": quotes, "result": "\n".join(lines)}
+
+    raw_sym = (req.symbol or "").strip().upper()
+    if not raw_sym:
+        return {"result": "Need a ticker or crypto symbol for that."}
+    try:
+        return await asyncio.wait_for(_fetch_single_quote(raw_sym), timeout=TIMEOUT_SEC + 1.0)
+    except asyncio.TimeoutError:
+        return {"symbol": raw_sym, "error": "timeout", "result": f"Quote lookup for {raw_sym} timed out."}
 
 @app.post("/tools/log_call")
 async def log_call(

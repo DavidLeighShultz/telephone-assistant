@@ -142,10 +142,8 @@ def _is_call_stale() -> bool:
 
 async def _post_tool(path: str, payload: dict, max_retries: int = 0) -> str:
     state = _get_call_state()
-    unlocked = bool(state.passphrase_unlocked) if state is not None else False
-    if path != "/tools/log_call" and (_is_call_stale() or not unlocked):
-        if not unlocked:
-            logger.info("Blocked tool call %s while passphrase gate is locked.", path)
+    if path != "/tools/log_call" and _is_call_stale():
+        logger.warning("Skipping tool call %s because call state is disconnected.", path)
         return ""
     if not TOOL_SERVER_URL:
         return "Live lookup isn't set up right now."

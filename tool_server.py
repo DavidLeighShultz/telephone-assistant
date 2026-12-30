@@ -912,12 +912,13 @@ async def _fetch_single_quote(raw_sym_in: str) -> Dict[str, Any]:
 
     # Strict guardrail: never fall back to web search or historical scrape blobs for futures/indices
     if strict_market:
-        err_msg = f"Chart feed returned no structured quote for {asset_type} symbol {raw_sym}; web-search fallback is disabled."
+        err_msg = f"No live {asset_type} quote is available on the free feed for {raw_sym} (no timestamped feed); web-search fallback is disabled."
         return {
             "symbol": raw_sym,
             "resolved_symbol": sym,
             "asset_type": asset_type,
-            "error": "chart_unavailable",
+            "error": "unsupported_free_feed",
+            "as_of": None,
             "source": "none",
             "result": err_msg,
         }

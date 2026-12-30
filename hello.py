@@ -142,9 +142,7 @@ def _is_call_stale() -> bool:
 
 async def _post_tool(path: str, payload: dict, max_retries: int = 0) -> str:
     state = _get_call_state()
-    if path != "/tools/log_call" and _is_call_stale():
-        logger.warning("Skipping tool call %s because call state is disconnected.", path)
-        return ""
+    
     if not TOOL_SERVER_URL:
         return "Live lookup isn't set up right now."
     url = f"{TOOL_SERVER_URL}{path}"
@@ -156,8 +154,6 @@ async def _post_tool(path: str, payload: dict, max_retries: int = 0) -> str:
     last_failure_msg = "I couldn't pull that up right now."
 
     for attempt in range(1, attempts + 1):
-        if path != "/tools/log_call" and _is_call_stale():
-            return ""
         try:
             req_start = time.monotonic()
             client = _get_http_client()
@@ -169,8 +165,6 @@ async def _post_tool(path: str, payload: dict, max_retries: int = 0) -> str:
             if elapsed_ms > 1500.0:
                 logger.warning("Slow tool call %s took %.1f ms", path, elapsed_ms)
             resp.raise_for_status()
-            if path != "/tools/log_call" and _is_call_stale():
-                return ""
             raw_text = resp.text or ""
             if not raw_text:
                 return "No info came back for that."
@@ -188,8 +182,6 @@ async def _post_tool(path: str, payload: dict, max_retries: int = 0) -> str:
             logger.warning("Tool call to %s failed (attempt %d/%d): %s", path, attempt, attempts, exc)
             last_failure_msg = "I couldn't pull that up right now."
 
-    if path != "/tools/log_call" and _is_call_stale():
-        return ""
     return last_failure_msg
 
 
@@ -223,21 +215,19 @@ class CoraPhoneAgent(Agent):
     @function_tool
     async def web_lookup(self, context: RunContext, query: str) -> str:
         """Look up current facts, answers, or general info."""
-        if _is_call_stale():
-            return ""
         key = " ".join(query.strip().lower().split())
         state = _get_call_state()
         inflight_map = state.web_search_inflight if state is not None else {}
         existing = inflight_map.get(key)
         if existing is not None and not existing.done():
             result = await asyncio.shield(existing)
-            return "" if _is_call_stale() else result
+            return result
 
         task = asyncio.create_task(_post_tool("/tools/web_search", {"query": query}, max_retries=1))
         inflight_map[key] = task
         try:
             result = await task
-            return "" if _is_call_stale() else result
+            return result
         finally:
             if inflight_map.get(key) is task:
                 inflight_map.pop(key, None)

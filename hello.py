@@ -195,7 +195,26 @@ class CoraPhoneAgent(Agent):
         normalized = symbol.strip().upper()
         if normalized in ("BTC", "BITCOIN", "BTCUSD", "BTC/USD"):
             normalized = "BTC-USD"
-        return await _post_tool("/tools/get_quote", {"symbol": normalized})
+        start_ts = time.monotonic()
+        try:
+            result = await asyncio.wait_for(
+                _post_tool("/tools/get_quote", {"symbol": normalized}),
+                timeout=6.0,
+            )
+            elapsed_ms = (time.monotonic() - start_ts) * 1000.0
+            if not result or not str(result).strip():
+                logger.warning("get_quote empty for %s after %.1f ms", normalized, elapsed_ms)
+                return f"No live quote is available for {normalized} right now."
+            logger.info("get_quote ok for %s in %.1f ms", normalized, elapsed_ms)
+            return str(result)
+        except asyncio.TimeoutError:
+            elapsed_ms = (time.monotonic() - start_ts) * 1000.0
+            logger.warning("get_quote timed out for %s after %.1f ms", normalized, elapsed_ms)
+            return f"That quote lookup for {normalized} timed out."
+        except Exception as exc:
+            elapsed_ms = (time.monotonic() - start_ts) * 1000.0
+            logger.warning("get_quote failed for %s after %.1f ms: %s", normalized, elapsed_ms, exc)
+            return f"I couldn't pull up a quote for {normalized} right now."
 
     @function_tool
     async def get_weather(self, context: RunContext, location: str) -> str:

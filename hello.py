@@ -32,8 +32,8 @@ TOOL_API_KEY = os.getenv("TOOL_API_KEY", "").strip()
 
 DTMF_DELAY_SEC = 20.0
 DTMF_DIGIT = (os.getenv("DTMF_DIGIT", "1").strip()[:1] or "1")
-POST_DTMF_PAUSE_SEC = 15.0
-TOTAL_STARTUP_BUDGET_SEC = 35.0
+POST_DTMF_PAUSE_SEC = 10.0
+TOTAL_STARTUP_BUDGET_SEC = 30.0
 TOOL_TIMEOUT_SEC = float(os.getenv("TOOL_TIMEOUT_SEC", "4.5"))
 MAX_TOOL_RESULT_CHARS = int(os.getenv("MAX_TOOL_RESULT_CHARS", "1200"))
 LA_TZ = ZoneInfo("America/Los_Angeles")
@@ -61,7 +61,7 @@ def _get_http_client() -> httpx.AsyncClient:
 
 def _build_system_instructions() -> str:
     now_la = datetime.now(LA_TZ).strftime("%A, %B %d, %Y at %I:%M %p %Z")
-    return f"""You are Cora, a laid-back, natural phone assistant talking to someone on a call.
+    return f\"\"\"You are Cora, a laid-back, natural phone assistant talking to someone on a call.
 Current California time: {now_la}. Always use America/Los_Angeles time unless the caller asks for another place.
 
 Identity & loop rules:
@@ -82,6 +82,7 @@ Style rules:
 - Never generate extra keypad/DTMF tones during calls.
 - Keep answers short and easy to hear on a phone line.
 - For live prices like Bitcoin, gold, or stocks (including day high and low), always call get_quote first.
+- Strict honesty for indices and futures: If get_quote reports that an index or futures symbol has no structured quote or is unavailable on the live feed, tell the caller plainly in one short sentence that no live quote is available—never read outdated or unverified numbers from web search or news.
 - For weather, temperature, wind speed/direction, gusts, or precipitation, always call get_weather.
 - For prices of cars, groceries, electronics, or consumer products, call get_price.
 - For current time or dates, use get_time or the California time above.
@@ -98,7 +99,7 @@ Style rules:
 - For texts, call send_sms. Every outbound text has a hard 155-character total limit (including the footer *send reply to 949.620.0762 or assistant.cora@gmail.com) and must use plain ASCII/GSM-7 characters only (no emojis, Unicode, or curly quotes). If send_sms returns an over-limit or character error, warn the caller and ask them to edit the message before trying again.
 - Immediately after send_sms returns, ALWAYS speak a short confirmation out loud naming the recipient (for example, "Sent your text to [phone].") if it succeeded, or state the error plainly without claiming it sent if it failed.
 - When calling lookup_business, include the city and state whenever mentioned so the lookup stays accurate.
-"""
+\"\"\"
 
 
 def _format_tool_payload(data: object, max_chars: int) -> str:
@@ -113,18 +114,37 @@ def _format_tool_payload(data: object, max_chars: int) -> str:
     return text
 
 
-_active_call_disconnected: Optional[asyncio.Event] = None
-_passphrase_unlocked: bool = False
-_web_search_inflight: dict[str, asyncio.Task[str]] = {}
+import contextvars
+from dataclasses import dataclass, field
+
+
+@dataclass
+class CallState:
+    disconnect_event: asyncio.Event = field(default_factory=asyncio.Event)
+    passphrase_unlocked: bool = False
+    web_search_inflight: dict[str, asyncio.Task[str]] = field(default_factory=dict)
+
+
+_current_call_state: contextvars.ContextVar[Optional[CallState]] = contextvars.ContextVar(
+    "current_call_state", default=None
+)
+_active_call_state: Optional[CallState] = None
+
+
+def _get_call_state() -> Optional[CallState]:
+    return _current_call_state.get() or _active_call_state
 
 
 def _is_call_stale() -> bool:
-    return _active_call_disconnected is not None and _active_call_disconnected.is_set()
+    state = _get_call_state()
+    return state is not None and state.disconnect_event.is_set()
 
 
 async def _post_tool(path: str, payload: dict, max_retries: int = 0) -> str:
-    if path != "/tools/log_call" and (_is_call_stale() or not _passphrase_unlocked):
-        if not _passphrase_unlocked:
+    state = _get_call_state()
+    unlocked = bool(state.passphrase_unlocked) if state is not None else False
+    if path != "/tools/log_call" and (_is_call_stale() or not unlocked):
+        if not unlocked:
             logger.info("Blocked tool call %s while passphrase gate is locked.", path)
         return ""
     if not TOOL_SERVER_URL:
@@ -181,7 +201,7 @@ class CoraPhoneAgent(Agent):
 
     @function_tool
     async def get_quote(self, context: RunContext, symbol: str) -> str:
-        """Look up a live or last closing stock, commodity, or crypto price (including day high and low) such as BTC-USD, GC=F, NVDA, or AAPL."""
+        \"\"\"Look up a live or last closing stock, commodity, or crypto price (including day high and low) such as BTC-USD, GC=F, NVDA, or AAPL.\"\"\"
         normalized = symbol.strip().upper()
         if normalized in ("BTC", "BITCOIN", "BTCUSD", "BTC/USD"):
             normalized = "BTC-USD"
@@ -189,82 +209,84 @@ class CoraPhoneAgent(Agent):
 
     @function_tool
     async def get_weather(self, context: RunContext, location: str) -> str:
-        """Get current weather including temperature, conditions, wind speed, wind direction, gusts, and precipitation for a city or location."""
+        \"\"\"Get current weather including temperature, conditions, wind speed, wind direction, gusts, and precipitation for a city or location.\"\"\"
         return await _post_tool("/tools/get_weather", {"location": location, "query": location})
 
     @function_tool
     async def get_price(self, context: RunContext, query: str) -> str:
-        """Look up pricing for automobiles, groceries, electronics, or consumer products."""
+        \"\"\"Look up pricing for automobiles, groceries, electronics, or consumer products.\"\"\"
         return await _post_tool("/tools/get_price", {"query": query})
 
     @function_tool
     async def get_time(self, context: RunContext, location: str = "America/Los_Angeles") -> str:
-        """Get the current local date and time in California or another location."""
+        \"\"\"Get the current local date and time in California or another location.\"\"\"
         return await _post_tool("/tools/get_time", {"location": location, "tz_name": "America/Los_Angeles"})
 
     @function_tool
     async def web_lookup(self, context: RunContext, query: str) -> str:
-        """Look up current facts, answers, or general info."""
+        \"\"\"Look up current facts, answers, or general info.\"\"\"
         if _is_call_stale():
             return ""
         key = " ".join(query.strip().lower().split())
-        existing = _web_search_inflight.get(key)
+        state = _get_call_state()
+        inflight_map = state.web_search_inflight if state is not None else {}
+        existing = inflight_map.get(key)
         if existing is not None and not existing.done():
             result = await asyncio.shield(existing)
             return "" if _is_call_stale() else result
 
         task = asyncio.create_task(_post_tool("/tools/web_search", {"query": query}, max_retries=1))
-        _web_search_inflight[key] = task
+        inflight_map[key] = task
         try:
             result = await task
             return "" if _is_call_stale() else result
         finally:
-            if _web_search_inflight.get(key) is task:
-                _web_search_inflight.pop(key, None)
+            if inflight_map.get(key) is task:
+                inflight_map.pop(key, None)
 
     @function_tool
     async def get_news(self, context: RunContext, query: str = "", category: str = "") -> str:
-        """Get recent news headlines or daily public schedules."""
+        \"\"\"Get recent news headlines or daily public schedules.\"\"\"
         return await _post_tool("/tools/get_news", {"query": query, "category": category})
 
     @function_tool
     async def read_article(self, context: RunContext, query: str = "", url: str = "") -> str:
-        """Fetch and read the full text of a news story or article by URL or headline."""
+        \"\"\"Fetch and read the full text of a news story or article by URL or headline.\"\"\"
         return await _post_tool("/tools/read_article", {"query": query, "url": url})
 
     @function_tool
     async def get_sports_scores(self, context: RunContext, league: str = "nfl", query: str = "") -> str:
-        """Get live, final, recent, or past sports scores (including yesterday or last game) for a league such as NFL, NBA, MLB, NHL, or MLS."""
+        \"\"\"Get live, final, recent, or past sports scores (including yesterday or last game) for a league such as NFL, NBA, MLB, NHL, or MLS.\"\"\"
         return await _post_tool("/tools/get_sports_scores", {"league": league, "query": query or league})
 
     @function_tool
     async def get_fx(self, context: RunContext, query: str = "", base: str = "USD", quote: str = "EUR") -> str:
-        """Get a currency exchange rate."""
+        \"\"\"Get a currency exchange rate.\"\"\"
         return await _post_tool("/tools/get_fx", {"query": query, "base": base, "quote": quote})
 
     @function_tool
     async def get_holidays(self, context: RunContext, country_code: str = "US", year: int = 2026) -> str:
-        """Get holiday dates for a country and year."""
+        \"\"\"Get holiday dates for a country and year.\"\"\"
         return await _post_tool("/tools/get_holidays", {"query": "", "country_code": country_code, "year": year})
 
     @function_tool
     async def get_earthquakes(self, context: RunContext, location: str = "California", days: int = 7) -> str:
-        """Get recent earthquakes."""
+        \"\"\"Get recent earthquakes.\"\"\"
         return await _post_tool("/tools/get_earthquakes", {"query": location, "location": location, "days": days})
 
     @function_tool
     async def lookup_business(self, context: RunContext, query: str) -> str:
-        """Look up a business or agency phone number, address, or contact info."""
+        \"\"\"Look up a business or agency phone number, address, or contact info.\"\"\"
         return await _post_tool("/tools/lookup_business", {"query": query})
 
     @function_tool
     async def lookup_media(self, context: RunContext, query: str) -> str:
-        """Look up music, albums, bands, or movies."""
+        \"\"\"Look up music, albums, bands, or movies.\"\"\"
         return await _post_tool("/tools/lookup_media", {"query": query})
 
     @function_tool
     async def get_distance(self, context: RunContext, origin: str, destination: str) -> str:
-        """Get flight time, straight-line distance, and driving distance between two places."""
+        \"\"\"Get flight time, straight-line distance, and driving distance between two places.\"\"\"
         return await _post_tool(
             "/tools/get_distance",
             {"query": f"{origin} to {destination}", "origin": origin, "destination": destination},
@@ -272,12 +294,12 @@ class CoraPhoneAgent(Agent):
 
     @function_tool
     async def lookup_medication(self, context: RunContext, query: str) -> str:
-        """Look up medication uses, warnings, or side effects."""
+        \"\"\"Look up medication uses, warnings, or side effects.\"\"\"
         return await _post_tool("/tools/lookup_medication", {"query": query})
 
     @function_tool
     async def convert_units(self, context: RunContext, value: float, from_unit: str, to_unit: str) -> str:
-        """Convert units such as miles to km or F to C."""
+        \"\"\"Convert units such as miles to km or F to C.\"\"\"
         return await _post_tool(
             "/tools/convert_units",
             {"query": "", "value": value, "from_unit": from_unit, "to_unit": to_unit},
@@ -285,17 +307,17 @@ class CoraPhoneAgent(Agent):
 
     @function_tool
     async def get_usage(self, context: RunContext) -> str:
-        """Check total call count and minutes used."""
+        \"\"\"Check total call count and minutes used.\"\"\"
         return await _post_tool("/tools/get_usage", {})
 
     @function_tool
     async def read_emails(self, context: RunContext, max_results: int = 5, query: str = "") -> str:
-        """Read recent Gmail messages or search inbox."""
+        \"\"\"Read recent Gmail messages or search inbox.\"\"\"
         return await _post_tool("/tools/read_emails", {"max_results": max_results, "query": query})
 
     @function_tool
     async def read_spam_emails(self, context: RunContext, max_results: int = 5, query: str = "") -> str:
-        """Read recent Gmail messages in the Spam folder or search Spam."""
+        \"\"\"Read recent Gmail messages in the Spam folder or search Spam.\"\"\"
         return await _post_tool(
             "/tools/read_spam_emails",
             {"max_results": max_results, "query": query, "label": "SPAM"},
@@ -303,7 +325,7 @@ class CoraPhoneAgent(Agent):
 
     @function_tool
     async def read_texts(self, context: RunContext, max_results: int = 5, query: str = "") -> str:
-        """Check incoming text messages forwarded from FlyNumber into Gmail."""
+        \"\"\"Check incoming text messages forwarded from FlyNumber into Gmail.\"\"\"
         combined_query = " ".join(part for part in [query.strip(), "SMS OR text OR FlyNumber"] if part)
         return await _post_tool(
             "/tools/read_emails",
@@ -312,7 +334,7 @@ class CoraPhoneAgent(Agent):
 
     @function_tool
     async def send_email(self, context: RunContext, to: str, subject: str, body: str) -> str:
-        """Send an email via Gmail. Only call after reading back to, subject, and body and receiving explicit caller confirmation."""
+        \"\"\"Send an email via Gmail. Only call after reading back to, subject, and body and receiving explicit caller confirmation.\"\"\"
         result = await _post_tool("/tools/send_email", {"to": to, "subject": subject, "body": body})
         if not result:
             return ""
@@ -326,7 +348,7 @@ class CoraPhoneAgent(Agent):
         query: str = "",
         max_results: int = 10,
     ) -> str:
-        """Move Gmail messages to Trash by message IDs or search query."""
+        \"\"\"Move Gmail messages to Trash by message IDs or search query.\"\"\"
         payload = {
             "message_ids": message_ids or [],
             "query": query,
@@ -336,7 +358,7 @@ class CoraPhoneAgent(Agent):
 
     @function_tool
     async def send_sms(self, context: RunContext, phone: str, message: str) -> str:
-        """Send a text message via Textbelt (155-char total limit with footer, ASCII/GSM-7 only)."""
+        \"\"\"Send a text message via Textbelt (155-char total limit with footer, ASCII/GSM-7 only).\"\"\"
         result = await _post_tool("/tools/send_sms", {"phone": phone, "message": message})
         if not result:
             return ""
@@ -363,7 +385,7 @@ def _has_sip_participant(room: rtc.Room) -> str | None:
 
 
 def _set_remote_audio_enabled(room: rtc.Room, enabled: bool) -> None:
-    """Mute/unmute remote SIP audio tracks during the startup gate."""
+    \"\"\"Mute/unmute remote SIP audio tracks during the startup gate.\"\"\"
     for participant in room.remote_participants.values():
         if participant.kind != rtc.ParticipantKind.PARTICIPANT_KIND_SIP:
             continue
@@ -417,7 +439,7 @@ async def _sleep_interruptible(
 
 
 async def _hangup_sip_participant(room: rtc.Room, sip_identity: Optional[str]) -> None:
-    """Terminate the SIP participant leg via LiveKit API so the phone line actually drops."""
+    \"\"\"Terminate the SIP participant leg via LiveKit API so the phone line actually drops.\"\"\"
     resolved_identity = sip_identity or _has_sip_participant(room)
     lk_url = (os.getenv("LIVEKIT_URL") or os.getenv("LIVEKIT_WS_URL") or "").strip()
     lk_key = os.getenv("LIVEKIT_API_KEY", "").strip()
@@ -481,7 +503,7 @@ async def _dispatch_dtmf_once(room: rtc.Room, sip_identity: Optional[str]) -> No
 
 
 def _set_local_audio_muted(room: rtc.Room, muted: bool) -> None:
-    """Mute/unmute assistant output audio publications during the startup gate."""
+    \"\"\"Mute/unmute assistant output audio publications during the startup gate.\"\"\"
     local_participant = getattr(room, "local_participant", None)
     if local_participant is None:
         return
@@ -507,11 +529,12 @@ async def entrypoint(ctx: JobContext) -> None:
     await ctx.connect()
     logger.info("Room connected; starting session and locking audio for startup gate.")
 
-    global _active_call_disconnected, _passphrase_unlocked
+    global _active_call_state
     room = ctx.room
-    disconnect_event = asyncio.Event()
-    _active_call_disconnected = disconnect_event
-    _passphrase_unlocked = False
+    call_state = CallState()
+    _current_call_state.set(call_state)
+    _active_call_state = call_state
+    disconnect_event = call_state.disconnect_event
     gate_complete = False
 
     def _on_room_disconnected(*_args: object) -> None:
@@ -565,12 +588,12 @@ async def entrypoint(ctx: JobContext) -> None:
                 return
             teardown_done = True
             disconnect_event.set()
-            for inflight_task in list(_web_search_inflight.values()):
+            for inflight_task in list(call_state.web_search_inflight.values()):
                 if not inflight_task.done():
                     inflight_task.cancel()
-            _web_search_inflight.clear()
+            call_state.web_search_inflight.clear()
             await _log_usage()
-            global _http_client, _http_client_loop, _active_call_disconnected
+            global _http_client, _http_client_loop, _active_call_state
             if _http_client is not None and not _http_client.is_closed:
                 try:
                     await _http_client.aclose()
@@ -578,8 +601,8 @@ async def entrypoint(ctx: JobContext) -> None:
                     pass
             _http_client = None
             _http_client_loop = None
-            if _active_call_disconnected is disconnect_event:
-                _active_call_disconnected = None
+            if _active_call_state is call_state:
+                _active_call_state = None
             if close_session and session_started and session is not None:
                 aclose = getattr(session, "aclose", None)
                 if callable(aclose):
@@ -602,8 +625,16 @@ async def entrypoint(ctx: JobContext) -> None:
     try:
         # Start AgentSession immediately so room/audio/realtime linking happens upfront,
         # while keeping both caller and assistant audio locked out for the startup gate.
+        import inspect
+        rt_kwargs: dict[str, object] = {"model": GEMINI_LIVE_MODEL, "voice": "Kore"}
+        try:
+            sig = inspect.signature(google.realtime.RealtimeModel.__init__)
+            if "session_resumption" in sig.parameters:
+                rt_kwargs["session_resumption"] = True
+        except Exception:
+            pass
         session = AgentSession(
-            llm=google.realtime.RealtimeModel(model=GEMINI_LIVE_MODEL, voice="Kore"),
+            llm=google.realtime.RealtimeModel(**rt_kwargs),
         )
         await session.start(
             agent=CoraPhoneAgent(),
@@ -636,7 +667,7 @@ async def entrypoint(ctx: JobContext) -> None:
 
         # 3. 15s post-DTMF pause with audio still locked out.
         if not await _sleep_interruptible(POST_DTMF_PAUSE_SEC, disconnect_event, room):
-            logger.info("Caller disconnected during 15s post-DTMF pause.")
+            logger.info("Caller disconnected during %.0fs post-DTMF pause.", POST_DTMF_PAUSE_SEC)
             return
 
         # 4. Enforce startup budget from connect before unlocking audio or greeting.
@@ -692,7 +723,7 @@ async def entrypoint(ctx: JobContext) -> None:
                 gate_ok = False
 
             if gate_ok:
-                _passphrase_unlocked = True
+                call_state.passphrase_unlocked = True
                 logger.info("Passphrase gate unlocked; tools are now enabled.")
             else:
                 logger.info("Passphrase gate failed or timed out; silencing session and hanging up SIP call.")

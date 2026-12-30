@@ -142,6 +142,8 @@ def _is_call_stale() -> bool:
 
 async def _post_tool(path: str, payload: dict, max_retries: int = 0) -> str:
     state = _get_call_state()
+    if path != "/tools/log_call" and (state is None or not state.passphrase_unlocked):
+        return "Passphrase not verified yet."
     
     if not TOOL_SERVER_URL:
         return "Live lookup isn't set up right now."
@@ -706,35 +708,63 @@ async def entrypoint(ctx: JobContext) -> None:
         except RuntimeError as exc:
             logger.info("Skipping greeting because session is no longer running: %s", exc)
 
-        # 6. Mandatory post-greeting passphrase gate (reads PASSPHRASE_PIN from Fly.io secret, 12s window, unlimited retries, SIP hang-up on timeout).
+        # 6. Mandatory post-greeting passphrase gate:
+        # Keep Cora's local audio muted while listening for the passphrase so she cannot
+        # respond during the gate or answer questions like Bitcoin before unlock.
         if not disconnect_event.is_set() and _is_room_connected(room):
+            gate_lock_active = True
+
+            async def _enforce_passphrase_local_mute() -> None:
+                while gate_lock_active and not disconnect_event.is_set() and _is_room_connected(room):
+                    _set_local_audio_muted(room, True)
+                    await asyncio.sleep(0.15)
+
+            gate_mute_task = asyncio.create_task(_enforce_passphrase_local_mute())
             try:
                 import passphrase_gate
                 passphrase_pin = os.getenv("PASSPHRASE_PIN", "").strip()
+
                 gate_ok = await passphrase_gate.run_passphrase_gate(
                     session=session,
                     room=room,
                     disconnect_event=disconnect_event,
                     timeout_sec=12.0,
                     passphrase=passphrase_pin,
-                    success_reply="hey, what's up?",
+                    success_reply="",
                 )
             except Exception as exc:
                 logger.warning("Passphrase gate error; disconnecting for security: %s", exc)
                 gate_ok = False
+            finally:
+                gate_lock_active = False
+                if not gate_mute_task.done():
+                    gate_mute_task.cancel()
+                    try:
+                        await gate_mute_task
+                    except BaseException:
+                        pass
 
             if gate_ok:
                 call_state.passphrase_unlocked = True
-                logger.info("Passphrase gate unlocked; tools are now enabled.")
-                # Suppress duplicate post-passphrase reply if the session has a queued turn.
                 interrupt_fn = getattr(session, "interrupt", None)
                 if callable(interrupt_fn):
                     try:
                         res = interrupt_fn()
                         if asyncio.iscoroutine(res):
                             await asyncio.wait_for(res, timeout=1.5)
-                    except Exception as exc:
-                        logger.debug("Post-passphrase interrupt skipped: %s", exc)
+                    except Exception:
+                        pass
+                _set_local_audio_muted(room, False)
+                logger.info("Passphrase gate unlocked; tools are now enabled.")
+                try:
+                    await asyncio.wait_for(
+                        session.generate_reply(
+                            instructions="Say exactly: hey, what's up?"
+                        ),
+                        timeout=6.0,
+                    )
+                except Exception as exc:
+                    logger.warning("Failed to speak single unlock reply: %s", exc)
             else:
                 logger.info("Passphrase gate failed or timed out; silencing session and hanging up SIP call.")
                 disconnect_event.set()

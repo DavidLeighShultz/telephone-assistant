@@ -726,6 +726,15 @@ async def entrypoint(ctx: JobContext) -> None:
             if gate_ok:
                 call_state.passphrase_unlocked = True
                 logger.info("Passphrase gate unlocked; tools are now enabled.")
+                # Suppress duplicate post-passphrase reply if the session has a queued turn.
+                interrupt_fn = getattr(session, "interrupt", None)
+                if callable(interrupt_fn):
+                    try:
+                        res = interrupt_fn()
+                        if asyncio.iscoroutine(res):
+                            await asyncio.wait_for(res, timeout=1.5)
+                    except Exception as exc:
+                        logger.debug("Post-passphrase interrupt skipped: %s", exc)
             else:
                 logger.info("Passphrase gate failed or timed out; silencing session and hanging up SIP call.")
                 disconnect_event.set()

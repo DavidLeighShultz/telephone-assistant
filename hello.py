@@ -627,12 +627,6 @@ async def entrypoint(ctx: JobContext) -> None:
         # while keeping both caller and assistant audio locked out for the startup gate.
         import inspect
         rt_kwargs: dict[str, object] = {"model": GEMINI_LIVE_MODEL, "voice": "Kore"}
-        try:
-            sig = inspect.signature(google.realtime.RealtimeModel.__init__)
-            if "session_resumption" in sig.parameters:
-                rt_kwargs["session_resumption"] = True
-        except Exception:
-            pass
         session = AgentSession(
             llm=google.realtime.RealtimeModel(**rt_kwargs),
         )

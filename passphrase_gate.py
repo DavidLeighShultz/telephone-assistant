@@ -240,40 +240,5 @@ async def run_passphrase_gate(
     if not matched:
         return False
 
-    # Interrupt any in-flight/queued model turn from the passphrase utterance before speaking once.
-    interrupt_fn = getattr(session, "interrupt", None)
-    if callable(interrupt_fn):
-        try:
-            res = interrupt_fn()
-            if asyncio.iscoroutine(res):
-                await asyncio.wait_for(res, timeout=1.5)
-        except Exception as exc:
-            logger.debug("Pre-unlock interrupt skipped: %s", exc)
-
-    spoken = False
-    if success_reply and success_reply.strip():
-        try:
-            await asyncio.wait_for(
-                session.generate_reply(
-                    instructions=(
-                        f"Say exactly: {success_reply}. "
-                        "Do not add any follow-up question or second sentence."
-                    )
-                ),
-                timeout=6.0,
-            )
-            spoken = True
-        except Exception as exc:
-            logger.warning("Failed to speak passphrase unlock reply: %s", exc)
-
-    # Drain any duplicate queued turn triggered right after the unlock utterance.
-    await asyncio.sleep(0.35)
-    if spoken and callable(interrupt_fn):
-        try:
-            res = interrupt_fn()
-            if asyncio.iscoroutine(res):
-                await asyncio.wait_for(res, timeout=1.0)
-        except Exception:
-            pass
-
+    # Gate only decides match/no-match; caller (hello.py) owns unmuting and unlock speech.
     return True

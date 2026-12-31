@@ -82,7 +82,7 @@ Style rules:
 - Never generate extra keypad/DTMF tones during calls.
 - Keep answers short and easy to hear on a phone line.
 - For live prices like Bitcoin, gold, or stocks (including day high and low), always call get_quote first.
-- Strict honesty for indices and futures: If get_quote reports that an index or futures symbol has no structured quote or is unavailable on the live feed, tell the caller plainly in one short sentence that no live quote is available—never read outdated or unverified numbers from web search or news.
+- Strict honesty for indices and futures: If no live quote is available, say so in one short sentence and never read unverified numbers.
 - For weather, temperature, wind speed/direction, gusts, or precipitation, always call get_weather.
 - For prices of cars, groceries, electronics, or consumer products, call get_price.
 - For current time or dates, use get_time or the California time above.
@@ -122,6 +122,7 @@ from dataclasses import dataclass, field
 class CallState:
     disconnect_event: asyncio.Event = field(default_factory=asyncio.Event)
     passphrase_unlocked: bool = False
+    pending_pre_unlock_turn: bool = False
     web_search_inflight: dict[str, asyncio.Task[str]] = field(default_factory=dict)
 
 
@@ -552,7 +553,7 @@ async def entrypoint(ctx: JobContext) -> None:
     def _on_session_error(err: object) -> None:
         msg = str(err).lower()
         if "go_away" in msg or "transport is closed" in msg or "closed unexpectedly" in msg:
-            logger.warning("Session/transport disconnect signal observed: %s", err)
+            logger.info("Clean transport teardown observed during disconnect: %s", err)
 
     def _on_participant_disconnected(participant: rtc.RemoteParticipant) -> None:
         if participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_SIP:
@@ -617,8 +618,12 @@ async def entrypoint(ctx: JobContext) -> None:
                 if callable(aclose):
                     try:
                         await aclose()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        msg = str(exc).lower()
+                        if "transport is closed" in msg or "closed" in msg:
+                            logger.info("Session closed cleanly after transport disconnect.")
+                        else:
+                            logger.debug("Session close notice: %s", exc)
 
     async def _on_shutdown() -> None:
         await _guarded_teardown(close_session=False)
@@ -713,13 +718,35 @@ async def entrypoint(ctx: JobContext) -> None:
         # respond during the gate or answer questions like Bitcoin before unlock.
         if not disconnect_event.is_set() and _is_room_connected(room):
             gate_lock_active = True
+            call_state.pending_pre_unlock_turn = False
 
-            async def _enforce_passphrase_local_mute() -> None:
+            def _on_gate_activity(*_args: object) -> None:
+                if gate_lock_active and not call_state.passphrase_unlocked:
+                    call_state.pending_pre_unlock_turn = True
+
+            attached_gate_handlers: list[tuple[str, object]] = []
+            if hasattr(session, "on"):
+                for ev_name in ("user_input_transcribed", "conversation_item_added", "agent_state_changed"):
+                    try:
+                        session.on(ev_name, _on_gate_activity)
+                        attached_gate_handlers.append((ev_name, _on_gate_activity))
+                    except Exception:
+                        pass
+
+            async def _enforce_passphrase_lockout() -> None:
                 while gate_lock_active and not disconnect_event.is_set() and _is_room_connected(room):
                     _set_local_audio_muted(room, True)
+                    interrupt_fn = getattr(session, "interrupt", None)
+                    if callable(interrupt_fn):
+                        try:
+                            res = interrupt_fn()
+                            if asyncio.iscoroutine(res):
+                                await asyncio.wait_for(res, timeout=0.5)
+                        except Exception:
+                            pass
                     await asyncio.sleep(0.15)
 
-            gate_mute_task = asyncio.create_task(_enforce_passphrase_local_mute())
+            gate_mute_task = asyncio.create_task(_enforce_passphrase_lockout())
             try:
                 import passphrase_gate
                 passphrase_pin = os.getenv("PASSPHRASE_PIN", "").strip()
@@ -743,9 +770,17 @@ async def entrypoint(ctx: JobContext) -> None:
                         await gate_mute_task
                     except BaseException:
                         pass
+                if hasattr(session, "off"):
+                    for ev_name, handler in attached_gate_handlers:
+                        try:
+                            session.off(ev_name, handler)
+                        except Exception:
+                            pass
 
             if gate_ok:
                 call_state.passphrase_unlocked = True
+                # Option A: clear any pre-unlock queued turns/replies and do NOT call a
+                # second hard-coded generate_reply; let the single natural unlock reply stand.
                 interrupt_fn = getattr(session, "interrupt", None)
                 if callable(interrupt_fn):
                     try:
@@ -754,17 +789,17 @@ async def entrypoint(ctx: JobContext) -> None:
                             await asyncio.wait_for(res, timeout=1.5)
                     except Exception:
                         pass
+                clear_fn = getattr(session, "clear_user_turn", None)
+                if callable(clear_fn):
+                    try:
+                        res = clear_fn()
+                        if asyncio.iscoroutine(res):
+                            await asyncio.wait_for(res, timeout=1.0)
+                    except Exception:
+                        pass
+                call_state.pending_pre_unlock_turn = False
                 _set_local_audio_muted(room, False)
-                logger.info("Passphrase gate unlocked; tools are now enabled.")
-                try:
-                    await asyncio.wait_for(
-                        session.generate_reply(
-                            instructions="Say exactly: hey, what's up?"
-                        ),
-                        timeout=6.0,
-                    )
-                except Exception as exc:
-                    logger.warning("Failed to speak single unlock reply: %s", exc)
+                logger.info("Passphrase gate unlocked; tools are now enabled (Option A single greeting).")
             else:
                 logger.info("Passphrase gate failed or timed out; silencing session and hanging up SIP call.")
                 disconnect_event.set()

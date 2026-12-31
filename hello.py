@@ -736,14 +736,6 @@ async def entrypoint(ctx: JobContext) -> None:
             async def _enforce_passphrase_lockout() -> None:
                 while gate_lock_active and not disconnect_event.is_set() and _is_room_connected(room):
                     _set_local_audio_muted(room, True)
-                    interrupt_fn = getattr(session, "interrupt", None)
-                    if callable(interrupt_fn):
-                        try:
-                            res = interrupt_fn()
-                            if asyncio.iscoroutine(res):
-                                await asyncio.wait_for(res, timeout=0.5)
-                        except Exception:
-                            pass
                     await asyncio.sleep(0.15)
 
             gate_mute_task = asyncio.create_task(_enforce_passphrase_lockout())
@@ -779,24 +771,8 @@ async def entrypoint(ctx: JobContext) -> None:
 
             if gate_ok:
                 call_state.passphrase_unlocked = True
-                # Option A: clear any pre-unlock queued turns/replies and do NOT call a
-                # second hard-coded generate_reply; let the single natural unlock reply stand.
-                interrupt_fn = getattr(session, "interrupt", None)
-                if callable(interrupt_fn):
-                    try:
-                        res = interrupt_fn()
-                        if asyncio.iscoroutine(res):
-                            await asyncio.wait_for(res, timeout=1.5)
-                    except Exception:
-                        pass
-                clear_fn = getattr(session, "clear_user_turn", None)
-                if callable(clear_fn):
-                    try:
-                        res = clear_fn()
-                        if asyncio.iscoroutine(res):
-                            await asyncio.wait_for(res, timeout=1.0)
-                    except Exception:
-                        pass
+                # Option A: avoid calling clear_user_turn or repeated interrupt() on Gemini Live
+                # because the Realtime API does not support message removal or clear_audio.
                 call_state.pending_pre_unlock_turn = False
                 _set_local_audio_muted(room, False)
                 logger.info("Passphrase gate unlocked; tools are now enabled (Option A single greeting).")

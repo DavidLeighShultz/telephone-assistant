@@ -24,6 +24,14 @@ from livekit.plugins import google
 
 load_dotenv()
 
+import warnings
+warnings.filterwarnings(
+    "ignore",
+    message=r".*RoomInputOptions.*deprecated.*",
+    category=DeprecationWarning,
+    module=r"livekit\.agents.*",
+)
+
 logger = logging.getLogger("voice-assistant-agent")
 logger.setLevel(logging.INFO)
 

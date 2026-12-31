@@ -15,7 +15,7 @@ from livekit.agents import (
     AgentServer,
     AgentSession,
     JobContext,
-    RoomInputOptions,
+    RoomOptions,
     RunContext,
     cli,
     function_tool,
@@ -647,7 +647,7 @@ async def entrypoint(ctx: JobContext) -> None:
         await session.start(
             agent=CoraPhoneAgent(),
             room=room,
-            room_input_options=RoomInputOptions(close_on_disconnect=False),
+            room_options=RoomOptions(close_on_disconnect=False),
         )
         session_started = True
         if hasattr(session, "on"):

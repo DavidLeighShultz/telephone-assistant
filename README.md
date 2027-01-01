@@ -1,1 +1,1 @@
-this project is an automated telephone AI assistant 
+This is an automated phone assistant app hosted on Fly.io that bridges Flynumber SIP calls into LiveKit rooms with Gemini Live, handles a startup hold, single DTMF tone, and passphrase check before unlocking audio, and delegates Gmail, SMS, usage logging, web searches, and numerous tool chains to a companion Fly.io tool server app.
